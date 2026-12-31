@@ -74,6 +74,9 @@ if ! az acr show -n "$ACR" -g "$RG" -o none 2>/dev/null; then
 fi
 if [ -z "${IMAGE_TAG:-}" ]; then
   az acr build -r "$ACR" -t "$APP:$TAG" .
+elif ! az acr repository show -n "$ACR" --image "$APP:$TAG" -o none; then
+  echo "IMAGE_TAG $TAG is not in registry $ACR; refusing to write secrets or update the app." >&2
+  exit 1
 fi
 
 az containerapp env create -n "$ENVN" -g "$RG" -l "$LOCATION" -o none 2>/dev/null || true
@@ -148,8 +151,11 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   fi
   az containerapp update -n "$APP" -g "$RG" "${UPDATE_ARGS[@]}" -o none
   if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
-    az containerapp secret remove -n "$APP" -g "$RG" \
-      --secret-names oauth-enc-prev -o none
+    if [ -n "$(az containerapp secret list -n "$APP" -g "$RG" \
+          --query "[?name=='oauth-enc-prev'].name" -o tsv)" ]; then
+      az containerapp secret remove -n "$APP" -g "$RG" \
+        --secret-names oauth-enc-prev -o none
+    fi
   fi
   echo "auth enabled; connect from Claude at https://$FQDN/mcp"
 else

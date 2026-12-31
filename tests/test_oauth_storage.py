@@ -11,7 +11,11 @@ import unittest
 from contextlib import asynccontextmanager
 
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+from azure.core.exceptions import (
+    ResourceExistsError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+)
 from cryptography.fernet import Fernet
 from fastmcp.server.auth.oauth_proxy.models import (
     JTIMapping,
@@ -139,6 +143,8 @@ class SyncFakeBlob(FakeBlob):
             raise err
         if self._name not in self._blobs and overwrite and etag is not None:
             raise ResourceNotFoundError("missing blob")
+        if not overwrite and self._name in self._blobs:
+            raise ResourceExistsError("blob exists")
         self._check_etag(etag, match_condition)
         payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
         self._blobs[self._name] = bytes(payload)
@@ -841,16 +847,99 @@ class SimulatedRestartTests(unittest.IsolatedAsyncioTestCase):
         sync = SyncFakeContainer()
         sync.blobs = dict(container.blobs)
         target = next(name for name in sync.blobs if name.endswith("client-1.json") or "client-1" in name)
+        original = sync.blobs[target]
 
         def bump(name):
             if name == target:
-                sync.blobs[name] = b'{"value":{"client_name":"updated-by-old-revision"}}'
-                sync.etags[name] = "etag-changed"
+                sync.etags[name] = f"etag-changed-{time.time_ns()}"
 
         sync.after_download = bump
-        OAuthClientStorage.reencrypt(FERNET_KEY, FERNET_KEY_OLD, container_client=sync)
-        self.assertEqual(
-            sync.blobs[target], b'{"value":{"client_name":"updated-by-old-revision"}}'
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth", "oauth-state", FERNET_KEY_OLD, container_client=sync
+        )
+        canary_before = sync.blobs["_meta/encryption-canary.json"]
+        with self.assertLogs("friend_mcp.oauth_storage", level="WARNING") as logs:
+            OAuthClientStorage.reencrypt(FERNET_KEY, FERNET_KEY_OLD, container_client=sync)
+        self.assertEqual(sync.blobs[target], original)
+        self.assertEqual(sync.blobs["_meta/encryption-canary.json"], canary_before)
+        joined = "\n".join(logs.output)
+        self.assertIn("left 1 blobs unchanged", joined)
+        self.assertNotIn(target, joined)
+
+    def test_reencrypt_retries_a_412_then_succeeds(self):
+        container = FakeContainer()
+        store = AzureBlobStore(container_client=container)
+
+        async def seed():
+            await OAuthClientStorage.wrap(store, FERNET_KEY_OLD).put(
+                "client-1", {"client_name": "original"}, collection="mcp-oauth-proxy-clients"
+            )
+
+        asyncio.run(seed())
+        sync = SyncFakeContainer()
+        sync.blobs = dict(container.blobs)
+        target = next(name for name in sync.blobs if "client-1" in name)
+        bumps = {"n": 0}
+
+        def bump_once(name):
+            if name == target and bumps["n"] == 0:
+                bumps["n"] += 1
+                sync.etags[name] = "etag-changed"
+
+        sync.after_download = bump_once
+        rewritten = OAuthClientStorage.reencrypt(
+            FERNET_KEY, FERNET_KEY_OLD, container_client=sync
+        )
+        self.assertGreaterEqual(rewritten, 1)
+        container.blobs = dict(sync.blobs)
+        loaded = asyncio.run(
+            OAuthClientStorage.wrap(
+                AzureBlobStore(container_client=container), FERNET_KEY
+            ).get("client-1", collection="mcp-oauth-proxy-clients")
+        )
+        self.assertEqual(loaded["client_name"], "original")
+
+    def test_reencrypt_skips_non_string_encrypted_data(self):
+        container = FakeContainer()
+        store = AzureBlobStore(container_client=container)
+
+        async def seed():
+            await OAuthClientStorage.wrap(store, FERNET_KEY_OLD).put(
+                "client-1", {"client_name": "rotate-me"}, collection="mcp-oauth-proxy-clients"
+            )
+
+        asyncio.run(seed())
+        sync = SyncFakeContainer()
+        sync.blobs = dict(container.blobs)
+        sync.blobs["mcp-oauth-proxy-clients/bad.json"] = json.dumps(
+            {"value": {"__encrypted_data__": 123, "__encryption_version__": 1}}
+        ).encode("utf-8")
+        with self.assertLogs("friend_mcp.oauth_storage", level="WARNING") as logs:
+            rewritten = OAuthClientStorage.reencrypt(
+                FERNET_KEY, FERNET_KEY_OLD, container_client=sync
+            )
+        self.assertGreaterEqual(rewritten, 1)
+        self.assertIn("skipped 1", "\n".join(logs.output))
+        self.assertIn("mcp-oauth-proxy-clients/bad.json", sync.blobs)
+
+    def test_concurrent_canary_write_succeeds_after_reverify(self):
+        container = SyncFakeContainer()
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth", "oauth-state", FERNET_KEY_OLD, container_client=container
+        )
+        canary_name = "_meta/encryption-canary.json"
+        writer = OAuthClientStorage.fernet_bundle(FERNET_KEY)
+
+        def rewrite_canary(name):
+            if name == canary_name:
+                container.blobs[name] = OAuthClientStorage._encrypt_canary(writer)
+                container.etags[name] = "etag-concurrent"
+
+        container.after_download = rewrite_canary
+        OAuthClientStorage.reencrypt(FERNET_KEY, FERNET_KEY_OLD, container_client=container)
+        OAuthClientStorage._decrypt_canary(
+            OAuthClientStorage.fernet_bundle(FERNET_KEY),
+            container.blobs[canary_name],
         )
 
     def test_cleanup_skips_missing_and_corrupt_blobs(self):

@@ -658,91 +658,135 @@ class OAuthClientStorage:
         )
         rewritten = 0
         skipped = 0
+        conflicts = 0
         try:
             for blob in client.list_blobs():
                 name = blob.name if hasattr(blob, "name") else str(blob)
                 if name.startswith("_meta/"):
                     continue
-                blob_client = client.get_blob_client(name)
-                try:
-                    downloader = blob_client.download_blob()
-                    payload = downloader.readall()
-                except Exception as exc:
-                    if type(exc).__name__ == "ResourceNotFoundError":
-                        continue
-                    raise
-                data = OAuthClientStorage._decode_store_blob(payload)
-                if data is None:
+                outcome = OAuthClientStorage._reencrypt_blob(
+                    client.get_blob_client(name), reader, writer
+                )
+                if outcome == "rewritten":
+                    rewritten += 1
+                elif outcome == "skipped":
                     skipped += 1
-                    continue
-                value = data.get("value")
-                if not isinstance(value, dict) or "__encrypted_data__" not in value:
-                    continue
-                try:
-                    token = base64.b64decode(value["__encrypted_data__"], validate=True)
-                    plain = reader.decrypt(token)
-                except (InvalidToken, ValueError):
-                    skipped += 1
-                    continue
-                new_token = writer.encrypt(plain)
-                data["value"] = {
-                    "__encrypted_data__": base64.b64encode(new_token).decode("ascii"),
-                    "__encryption_version__": value.get("__encryption_version__", 1),
-                }
-                etag = OAuthClientStorage._blob_etag(downloader)
-                try:
-                    if etag:
-                        blob_client.upload_blob(
-                            json.dumps(data, separators=(",", ":")).encode("utf-8"),
-                            overwrite=True,
-                            etag=etag,
-                            match_condition=MatchConditions.IfNotModified,
-                        )
-                    else:
-                        blob_client.upload_blob(
-                            json.dumps(data, separators=(",", ":")).encode("utf-8"),
-                            overwrite=True,
-                        )
-                except Exception as exc:
-                    if type(exc).__name__ in {
-                        "ResourceNotFoundError",
-                        "ResourceModifiedError",
-                    }:
-                        continue
-                    raise
-                rewritten += 1
+                elif outcome == "conflict":
+                    conflicts += 1
             if skipped:
                 logger.warning(
                     "OAuth storage re-encrypt skipped %d undecryptable or corrupt blobs",
                     skipped,
                 )
-            canary = client.get_blob_client(_CANARY_BLOB)
-            try:
-                downloader = canary.download_blob()
-                existing = downloader.readall()
-            except Exception as exc:
-                if type(exc).__name__ != "ResourceNotFoundError":
-                    raise
-                canary.upload_blob(
-                    OAuthClientStorage._encrypt_canary(writer), overwrite=False
+            if conflicts:
+                logger.warning(
+                    "OAuth storage re-encrypt left %d blobs unchanged after concurrent updates; canary stays on the previous key",
+                    conflicts,
                 )
             else:
-                OAuthClientStorage._decrypt_canary(reader, existing)
-                etag = OAuthClientStorage._blob_etag(downloader)
+                OAuthClientStorage._rewrite_canary_after_pass(client, reader, writer)
+        finally:
+            OAuthClientStorage._close_sync(credential, service)
+        return rewritten
+
+    @staticmethod
+    def _reencrypt_blob(blob_client: Any, reader: MultiFernet, writer: MultiFernet) -> str:
+        """Rewrite one blob under the current key. Retry a 412 up to 3 times."""
+        for _attempt in range(3):
+            try:
+                downloader = blob_client.download_blob()
+                payload = downloader.readall()
+            except Exception as exc:
+                if type(exc).__name__ == "ResourceNotFoundError":
+                    return "missing"
+                raise
+            data = OAuthClientStorage._decode_store_blob(payload)
+            if data is None:
+                return "skipped"
+            value = data.get("value")
+            if not isinstance(value, dict) or "__encrypted_data__" not in value:
+                return "ignored"
+            encrypted = value["__encrypted_data__"]
+            if not isinstance(encrypted, str):
+                return "skipped"
+            try:
+                token = base64.b64decode(encrypted, validate=True)
+                plain = reader.decrypt(token)
+            except (InvalidToken, ValueError, TypeError):
+                return "skipped"
+            new_token = writer.encrypt(plain)
+            data["value"] = {
+                "__encrypted_data__": base64.b64encode(new_token).decode("ascii"),
+                "__encryption_version__": value.get("__encryption_version__", 1),
+            }
+            etag = OAuthClientStorage._blob_etag(downloader)
+            try:
                 if etag:
-                    canary.upload_blob(
-                        OAuthClientStorage._encrypt_canary(writer),
+                    blob_client.upload_blob(
+                        json.dumps(data, separators=(",", ":")).encode("utf-8"),
                         overwrite=True,
                         etag=etag,
                         match_condition=MatchConditions.IfNotModified,
                     )
                 else:
-                    canary.upload_blob(
-                        OAuthClientStorage._encrypt_canary(writer), overwrite=True
+                    blob_client.upload_blob(
+                        json.dumps(data, separators=(",", ":")).encode("utf-8"),
+                        overwrite=True,
                     )
-        finally:
-            OAuthClientStorage._close_sync(credential, service)
-        return rewritten
+            except Exception as exc:
+                if type(exc).__name__ == "ResourceNotFoundError":
+                    return "missing"
+                if type(exc).__name__ == "ResourceModifiedError":
+                    continue
+                raise
+            return "rewritten"
+        return "conflict"
+
+    @staticmethod
+    def _rewrite_canary_after_pass(client: Any, reader: MultiFernet, writer: MultiFernet) -> None:
+        """Rewrite the canary under the current key after a complete data pass."""
+        canary = client.get_blob_client(_CANARY_BLOB)
+        try:
+            downloader = canary.download_blob()
+            existing = downloader.readall()
+        except Exception as exc:
+            if type(exc).__name__ != "ResourceNotFoundError":
+                raise
+            try:
+                canary.upload_blob(
+                    OAuthClientStorage._encrypt_canary(writer), overwrite=False
+                )
+            except Exception as create_exc:
+                if type(create_exc).__name__ not in {
+                    "ResourceExistsError",
+                    "ResourceModifiedError",
+                }:
+                    raise
+                existing = canary.download_blob().readall()
+                OAuthClientStorage._decrypt_canary(reader, existing)
+            return
+        OAuthClientStorage._decrypt_canary(reader, existing)
+        etag = OAuthClientStorage._blob_etag(downloader)
+        try:
+            if etag:
+                canary.upload_blob(
+                    OAuthClientStorage._encrypt_canary(writer),
+                    overwrite=True,
+                    etag=etag,
+                    match_condition=MatchConditions.IfNotModified,
+                )
+            else:
+                canary.upload_blob(
+                    OAuthClientStorage._encrypt_canary(writer), overwrite=True
+                )
+        except Exception as exc:
+            if type(exc).__name__ not in {
+                "ResourceExistsError",
+                "ResourceModifiedError",
+            }:
+                raise
+            current = canary.download_blob().readall()
+            OAuthClientStorage._decrypt_canary(reader, current)
 
     @staticmethod
     def build(*, probe: bool | None = None, container_client: Any = None) -> AsyncKeyValue | None:

@@ -49,8 +49,10 @@ client is created later on the server event loop:
 4. Delete expired blobs in every collection except client registrations.
    A blob deleted by the serving revision, or one corrupt blob, is skipped.
 5. If `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is set, re-encrypt every
-   readable entry under the current key with a conditional ETag upload, then
-   rewrite the canary last. Undecryptable blobs are skipped and counted.
+   readable entry under the current key with a conditional ETag upload,
+   retrying a 412 up to 3 times, then rewrite the canary last. Undecryptable
+   blobs are skipped and counted. If a blob still conflicts after those
+   retries, the canary stays under the previous key.
 
 Do not put a lifecycle rule on the whole container. That would delete live
 client registrations. Expiry is stored on each blob and enforced on read and
@@ -137,20 +139,36 @@ RBAC assignments can take several minutes to apply.
    every readable blob under the new key, then rewrites the canary last.
    Undecryptable blobs are skipped and counted in the log. Reads still
    succeed with either key until that pass finishes.
-4. Wait until the old revision is gone, then restart the new revision once
-   more so a final re-encrypt pass catches writes the old revision made
-   under the old key.
+4. While the old revision is still serving, it has only the old key.
+   Entries already rewritten under the new key look missing to that
+   revision, so some requests can fail during the overlap. After the canary
+   moves to the new key, the old revision cannot restart. Confirm the old
+   revision is inactive, then restart the new revision so a final
+   re-encrypt pass catches writes the old revision made under the old key:
+
+```bash
+az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp --all \
+  --query "[].{name:name, active:properties.active, traffic:properties.trafficWeight}" -o table
+az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --query "[?properties.active].name" -o tsv
+NEW_REVISION=$(az containerapp show -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --query properties.latestRevisionName -o tsv)
+az containerapp revision restart -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --revision "$NEW_REVISION"
+```
+
+   The active list should contain only the new revision before that restart.
 5. Rerun `deploy.sh` without `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. The
    script removes the previous env var, then removes the secret after the
-   update.
+   update if `oauth-enc-prev` is present.
 
 Removing `_PREVIOUS` before that restart and re-encrypt pass finishes makes
 unread registrations and idle tokens undecryptable. Those clients must sign
 in again.
 
 To roll back to an image that is already in the registry, set `IMAGE_TAG` to
-that tag. `deploy.sh` then skips the build. A normal build refuses a dirty
-working tree.
+that tag. `deploy.sh` checks that the tag exists, then skips the build. A
+normal build refuses a dirty working tree.
 
 ## Canary recovery and rollback
 

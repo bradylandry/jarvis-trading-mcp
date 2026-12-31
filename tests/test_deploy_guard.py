@@ -74,6 +74,20 @@ if args[:3] == ["acr", "credential", "show"] and "username" in joined:
 if args[:3] == ["acr", "credential", "show"]:
     print("fake-acr-password")
     sys.exit(0)
+if args[:3] == ["acr", "repository", "show"]:
+    sys.exit(1 if os.environ.get("AZ_IMAGE_MISSING") == "1" else 0)
+if args[:3] == ["containerapp", "secret", "list"]:
+    if os.environ.get("AZ_PREV_SECRET") == "1":
+        print("oauth-enc-prev")
+    sys.exit(0)
+if args[:3] == ["containerapp", "secret", "remove"]:
+    if os.environ.get("AZ_PREV_SECRET") != "1":
+        print("secret oauth-enc-prev was not found", file=sys.stderr)
+        sys.exit(1)
+    if os.environ.get("AZ_REMOVE_FAIL") == "1":
+        print("secret remove failed", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 sys.exit(0)
 '''
 
@@ -183,8 +197,8 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotIn("--secrets", auth_update)
         self.assertIn("oauth-enc-key=<redacted>", calls[secret_idx])
         self.assertIn("auth-client-secret=<redacted>", calls[secret_idx])
-        remove_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp secret remove"))
-        self.assertGreater(remove_idx, update_idxs[0])
+        self.assertTrue(any(c.startswith("containerapp secret list") for c in calls))
+        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
         self.assertTrue(any("acrjarvismcp.azurecr.io/" in c and ":latest" not in c for c in calls))
 
     def test_rerun_existing_app_updates_image_and_preserves_merge_semantics(self):
@@ -226,7 +240,37 @@ class DeployGuardTests(unittest.TestCase):
         r, calls = self.run_deploy({"IMAGE_TAG": "rollbacktag"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(any(c.startswith("acr build") for c in calls))
+        self.assertTrue(any(c.startswith("acr repository show") for c in calls))
         self.assertTrue(any("rollbacktag" in c for c in calls))
+
+    def test_absent_previous_secret_does_not_fail_deploy(self):
+        r, calls = self.run_deploy(AUTH_STORAGE)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(any(c.startswith("containerapp secret list") for c in calls))
+        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
+
+    def test_present_previous_secret_is_removed_after_update(self):
+        r, calls = self.run_deploy({**AUTH_STORAGE, "AZ_PREV_SECRET": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        update_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp update"))
+        remove_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp secret remove"))
+        self.assertGreater(remove_idx, update_idx)
+
+    def test_previous_secret_remove_error_fails_deploy(self):
+        r, calls = self.run_deploy(
+            {**AUTH_STORAGE, "AZ_PREV_SECRET": "1", "AZ_REMOVE_FAIL": "1"}
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(any(c.startswith("containerapp secret remove") for c in calls))
+
+    def test_missing_image_tag_stops_before_secrets(self):
+        r, calls = self.run_deploy(
+            {**AUTH_STORAGE, "IMAGE_TAG": "missingtag", "AZ_IMAGE_MISSING": "1"}
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(any(c.startswith("acr repository show") for c in calls))
+        self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
+        self.assertIn("IMAGE_TAG", r.stderr)
 
 
 if __name__ == "__main__":
