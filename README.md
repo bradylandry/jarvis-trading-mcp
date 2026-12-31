@@ -262,6 +262,8 @@ to avoid leaking upstream content into your context.
   `trading.landrycmd.com`, `AzureProvider` OAuth (enabled when
   `AUTH_CLIENT_ID` is set), backend token via Key Vault / Keychain, and a
   lock-guarded rate limiter. It fails closed on a public bind without auth.
+  Deployed sign-in state lives in encrypted Azure Blob Storage
+  (`friend_mcp/oauth_storage.py`); see `docs/oauth-durable-storage.md`.
 - `run-local.sh` starts it on loopback with the token from the Keychain, no
   OAuth, for development.
 - `deploy.sh` builds the image in ACR and deploys to Azure Container Apps,
@@ -269,7 +271,7 @@ to avoid leaking upstream content into your context.
   tenant. The full setup runbook (tenant, app registration, the
   `requestedAccessTokenVersion=2` gotcha) lives in Brady's notes.
 - Deps are pinned in `requirements.txt` / `pyproject.toml`: `fastmcp`,
-  `httpx`, `azure-identity`, `azure-keyvault-secrets`.
+  `httpx`, `azure-identity`, `azure-keyvault-secrets`, `azure-storage-blob`.
 
 ## License
 

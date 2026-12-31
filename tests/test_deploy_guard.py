@@ -18,7 +18,7 @@ class DeployGuardTests(unittest.TestCase):
                 # records that az was reached (no arguments, so no secret lands in the log) and stops the script
                 f.write(f"#!/bin/sh\necho called >> '{log}'\nexit 97\n")
             os.chmod(az, os.stat(az).st_mode | stat.S_IEXEC)
-            env = {k: v for k, v in os.environ.items() if not k.startswith("AUTH_")}
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("AUTH_", "OAUTH_"))}
             env["PATH"] = d + os.pathsep + env.get("PATH", "")
             env.update(extra)
             r = subprocess.run(["bash", os.path.join(REPO, "deploy.sh")], cwd=REPO, env=env,
@@ -47,9 +47,27 @@ class DeployGuardTests(unittest.TestCase):
 
     def test_full_settings_reach_az(self):
         r, called = self.run_deploy({"AUTH_CLIENT_ID": "id", "AUTH_TENANT_ID": "tenant",
-                                     "AUTH_CLIENT_SECRET": SECRET})
+                                     "AUTH_CLIENT_SECRET": SECRET,
+                                     "OAUTH_STORAGE_ACCOUNT": "stjarvismcpoauth",
+                                     "OAUTH_STORAGE_ENCRYPTION_KEY": "fake-fernet-key-value"})
         self.assertTrue(called)
         self.assertNotIn(SECRET, r.stdout + r.stderr)
+        self.assertNotIn("fake-fernet-key-value", r.stdout + r.stderr)
+
+    def test_auth_without_storage_account_stops_before_az(self):
+        r, called = self.run_deploy({"AUTH_CLIENT_ID": "id", "AUTH_TENANT_ID": "tenant",
+                                     "AUTH_CLIENT_SECRET": SECRET,
+                                     "OAUTH_STORAGE_ENCRYPTION_KEY": "fake-fernet-key-value"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(called)
+        self.assertIn("OAUTH_STORAGE_ACCOUNT", r.stderr)
+
+    def test_auth_update_uses_set_env_vars_not_replace(self):
+        with open(os.path.join(REPO, "deploy.sh")) as f:
+            script = f.read()
+        self.assertIn("--set-env-vars", script)
+        update = script.split("az containerapp update", 1)[1]
+        self.assertNotIn("--replace-env-vars", update)
 
     def test_first_deploy_without_auth_reaches_az(self):
         r, called = self.run_deploy({})

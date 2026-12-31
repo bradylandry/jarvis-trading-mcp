@@ -16,7 +16,7 @@ CODE = (
 
 def start(extra):
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("AUTH_", "JARVIS_", "KEY_VAULT", "ALLOW_"))}
+           if not k.startswith(("AUTH_", "JARVIS_", "KEY_VAULT", "ALLOW_", "OAUTH_"))}
     env.update(
         PYTHONPATH=REPO,
         JARVIS_TRADING_TOKEN="fake",

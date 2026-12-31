@@ -22,6 +22,12 @@ KV_SECRET="jarvis-trading-token"                    # secret holding the X-API-T
 AUTH_CLIENT_ID="${AUTH_CLIENT_ID:-}"
 AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET:-}"
 AUTH_TENANT_ID="${AUTH_TENANT_ID:-}"               # landrycmd / personal Default Directory tenant id
+# Durable OAuth state (required whenever AUTH_CLIENT_ID is set). See docs/oauth-durable-storage.md
+# for the one-time storage account, container, and Storage Blob Data Contributor steps.
+# This script does not create those Azure resources.
+OAUTH_STORAGE_ACCOUNT="${OAUTH_STORAGE_ACCOUNT:-}"
+OAUTH_STORAGE_CONTAINER="${OAUTH_STORAGE_CONTAINER:-oauth-state}"
+OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY:-}"
 # --------------------
 
 # Fail CLOSED on half-set sign-in, before touching Azure. With an empty client secret the server's
@@ -33,6 +39,14 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   fi
   if [ -z "${AUTH_TENANT_ID//[[:space:]]/}" ]; then
     echo "AUTH_CLIENT_ID is set but AUTH_TENANT_ID is empty; set it to the landrycmd tenant id." >&2
+    exit 1
+  fi
+  if [ -z "${OAUTH_STORAGE_ACCOUNT//[[:space:]]/}" ]; then
+    echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ACCOUNT is empty; durable Blob storage is required." >&2
+    exit 1
+  fi
+  if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY//[[:space:]]/}" ]; then
+    echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ENCRYPTION_KEY is empty; set the Fernet key." >&2
     exit 1
   fi
 fi
@@ -65,15 +79,24 @@ PID=$(az containerapp show -n "$APP" -g "$RG" --query identity.principalId -o ts
 az keyvault set-policy --name "${KV_URL#https://}" --object-id "$PID" --secret-permissions get 2>/dev/null \
   || echo "NOTE: grant the MI '$PID' get access on secret '$KV_SECRET' (RBAC or access policy)."
 
-# Once the app is registered in the landrycmd tenant, re-run this block with AUTH_* set:
+# Once the app is registered in the landrycmd tenant, re-run this block with AUTH_* set.
+# --set-env-vars merges into the existing environment. Do not use --replace-env-vars here:
+# that flag replaces the whole env list and would drop KEY_VAULT_URL, JARVIS_*, and the
+# durable OAuth storage settings on a rerun.
 if [ -n "$AUTH_CLIENT_ID" ]; then
   az containerapp update -n "$APP" -g "$RG" \
+    --secrets \
+      auth-client-secret="$AUTH_CLIENT_SECRET" \
+      oauth-storage-encryption-key="$OAUTH_STORAGE_ENCRYPTION_KEY" \
     --set-env-vars \
       AUTH_CLIENT_ID="$AUTH_CLIENT_ID" \
       AUTH_TENANT_ID="$AUTH_TENANT_ID" \
       PUBLIC_BASE_URL="https://$FQDN" \
-    --secrets auth-client-secret="$AUTH_CLIENT_SECRET" \
-    --replace-env-vars AUTH_CLIENT_SECRET=secretref:auth-client-secret \
+      AUTH_CLIENT_SECRET=secretref:auth-client-secret \
+      OAUTH_STORAGE_ACCOUNT="$OAUTH_STORAGE_ACCOUNT" \
+      OAUTH_STORAGE_CONTAINER="$OAUTH_STORAGE_CONTAINER" \
+      OAUTH_REQUIRE_DURABLE_STORAGE=1 \
+      OAUTH_STORAGE_ENCRYPTION_KEY=secretref:oauth-storage-encryption-key \
     -o none
   echo "auth enabled; connect from Claude at https://$FQDN/mcp"
 else

@@ -3,3 +3,5 @@ mcp==1.29.0          # pin explicitly: FastMCP allows >=1.24,<2.0, so this would
 httpx==0.28.1
 azure-identity==1.25.3
 azure-keyvault-secrets==4.9.0
+azure-storage-blob==12.31.1  # durable OAuth client_storage (py-key-value 0.4.6 has no Blob store)
+aiohttp==3.14.5              # async transport for azure-identity.aio + azure-storage-blob

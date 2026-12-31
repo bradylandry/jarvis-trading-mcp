@@ -18,6 +18,9 @@ All tools are read-only research: none place orders, move funds, or write anythi
 Env vars:
   # user auth (deployed only; landrycmd tenant)
   AUTH_CLIENT_ID, AUTH_CLIENT_SECRET, AUTH_TENANT_ID, PUBLIC_BASE_URL
+  # durable OAuth state (deployed). AUTH_CLIENT_SECRET still signs FastMCP JWTs and must stay unchanged.
+  OAUTH_STORAGE_ACCOUNT, OAUTH_STORAGE_CONTAINER, OAUTH_STORAGE_ENCRYPTION_KEY
+  OAUTH_REQUIRE_DURABLE_STORAGE          -> refuse to start without durable Blob storage
   # backend token (one source required):
   JARVIS_TRADING_TOKEN                        -> local dev (from Keychain via run-local.sh)
   KEY_VAULT_URL + JARVIS_TOKEN_SECRET_NAME    -> Azure (pull via Managed Identity)
@@ -41,6 +44,8 @@ import httpx
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.azure import AzureProvider
 
+from friend_mcp.oauth_storage import OAuthClientStorage
+
 API_BASE = os.environ.get("JARVIS_TRADING_API", "https://trading.landrycmd.com").rstrip("/")
 TIMEOUT_S = 90
 RATE_LIMIT_MAX_CALLS = int(os.environ.get("JARVIS_TRADING_MAX_CALLS_PER_MIN", "30"))
@@ -62,6 +67,13 @@ if os.environ.get("AUTH_CLIENT_ID"):
         tenant_id=os.environ["AUTH_TENANT_ID"],
         required_scopes=["read"],
         base_url=os.environ["PUBLIC_BASE_URL"],
+        client_storage=OAuthClientStorage.build(
+            probe=OAuthClientStorage.require_durable()
+        ),
+    )
+elif OAuthClientStorage.require_durable() or OAuthClientStorage.any_storage_env_set():
+    raise SystemExit(
+        "refusing to start: durable OAuth storage is configured but AUTH_CLIENT_ID is empty"
     )
 
 mcp = FastMCP(
