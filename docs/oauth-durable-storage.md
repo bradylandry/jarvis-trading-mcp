@@ -82,10 +82,27 @@ an earlier image-only revision.
 `JARVIS_*`, and the durable OAuth storage settings.
 
 When `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is unset, `deploy.sh` removes
-that env var and the `oauth-enc-prev` secret.
+that env var. It does not remove old key secrets.
 
-Secret names are `auth-client-secret`, `oauth-enc-key`, and `oauth-enc-prev`
-(Container Apps secret names are limited to 20 characters).
+Each deploy writes the current Fernet key to a versioned secret
+`oauth-enc-key-<tag>`, where `<tag>` is the image tag. The new revision
+points `OAUTH_STORAGE_ENCRYPTION_KEY` at that secret. `deploy.sh` refuses
+to `secret set` a name that an active revision already references, so a
+restart of the old revision keeps its own key. During rotation, set
+`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to a non-empty value. The rotation
+revision then reads `_PREVIOUS` from the key secret the active revision
+already uses.
+
+Remove an unused versioned key secret only with:
+
+```bash
+scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<tag>
+```
+
+That script refuses to remove the secret while any active revision still
+references it.
+
+`auth-client-secret` is written only when no active revision references it.
 
 ## One-time Azure setup
 
@@ -165,8 +182,9 @@ az containerapp logs show -n jarvis-trading-mcp -g rg-jarvis-mcp \
    If that warning is present, restart the new revision again and recheck.
    Do not continue to step 5 while the warning is still in the logs.
 5. Rerun `deploy.sh` without `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. The
-   script removes the previous env var, then removes the secret after the
-   update if `oauth-enc-prev` is present.
+   script removes the previous env var and leaves old versioned key secrets
+   in place. After no active revision references an old secret, remove it
+   with `scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<old-tag>`.
 
 Removing `_PREVIOUS` before that restart and re-encrypt pass finishes makes
 unread registrations and idle tokens undecryptable. Those clients must sign

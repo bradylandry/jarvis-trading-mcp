@@ -119,12 +119,53 @@ az containerapp registry set -n "$APP" -g "$RG" \
 # half-configured and a secret-only change still rolls out.
 # --set-env-vars merges. --replace-env-vars would drop KEY_VAULT_URL and JARVIS_*.
 if [ -n "$AUTH_CLIENT_ID" ]; then
-  SECRET_ARGS=(
-    auth-client-secret="$AUTH_CLIENT_SECRET"
-    oauth-enc-key="$OAUTH_STORAGE_ENCRYPTION_KEY"
-  )
-  if [ -n "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
-    SECRET_ARGS+=(oauth-enc-prev="$OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS")
+  KEY_TAG="$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
+  KEY_TAG="${KEY_TAG#-}"
+  KEY_TAG="${KEY_TAG%-}"
+  KEY_SECRET="oauth-enc-key-${KEY_TAG}"
+  if [ "${#KEY_SECRET}" -gt 63 ] || ! [[ "$KEY_SECRET" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]]; then
+    echo "refusing to deploy: versioned key secret name '$KEY_SECRET' is not a valid Container Apps secret name." >&2
+    exit 1
+  fi
+
+  ACTIVE_REFS=""
+  LIVE_KEY_SECRET=""
+  ACTIVE_REVISIONS="$(az containerapp revision list -n "$APP" -g "$RG" \
+    --query "[?properties.active].name" -o tsv)"
+  while IFS= read -r rev; do
+    [ -z "$rev" ] && continue
+    REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json)"
+    REV_REFS="$(printf '%s' "$REV_JSON" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+envs = (((doc.get("properties") or {}).get("template") or {}).get("containers") or [{}])[0].get("env") or []
+for item in envs:
+    ref = item.get("secretRef")
+    if ref:
+        print(ref)
+')"
+    KEY_REF="$(printf '%s' "$REV_JSON" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+envs = (((doc.get("properties") or {}).get("template") or {}).get("containers") or [{}])[0].get("env") or []
+for item in envs:
+    if item.get("name") == "OAUTH_STORAGE_ENCRYPTION_KEY" and item.get("secretRef"):
+        print(item["secretRef"])
+')"
+    ACTIVE_REFS="${ACTIVE_REFS}"$'\n'"${REV_REFS}"
+    if [ -n "$KEY_REF" ]; then
+      LIVE_KEY_SECRET="$KEY_REF"
+    fi
+  done <<< "$ACTIVE_REVISIONS"
+
+  if printf '%s\n' "$ACTIVE_REFS" | grep -qx "$KEY_SECRET"; then
+    echo "refusing to deploy: secret $KEY_SECRET is referenced by an active revision; use a new image tag." >&2
+    exit 1
+  fi
+
+  SECRET_ARGS=("$KEY_SECRET=$OAUTH_STORAGE_ENCRYPTION_KEY")
+  if ! printf '%s\n' "$ACTIVE_REFS" | grep -qx "auth-client-secret"; then
+    SECRET_ARGS+=(auth-client-secret="$AUTH_CLIENT_SECRET")
   fi
   az containerapp secret set -n "$APP" -g "$RG" --secrets "${SECRET_ARGS[@]}" -o none
 
@@ -136,10 +177,14 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
     OAUTH_STORAGE_ACCOUNT="$OAUTH_STORAGE_ACCOUNT"
     OAUTH_STORAGE_CONTAINER="$OAUTH_STORAGE_CONTAINER"
     OAUTH_REQUIRE_DURABLE_STORAGE=1
-    OAUTH_STORAGE_ENCRYPTION_KEY=secretref:oauth-enc-key
+    OAUTH_STORAGE_ENCRYPTION_KEY="secretref:$KEY_SECRET"
   )
   if [ -n "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
-    ENV_ARGS+=(OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS=secretref:oauth-enc-prev)
+    if [ -z "$LIVE_KEY_SECRET" ]; then
+      echo "refusing to rotate: no active revision references a current OAuth key secret." >&2
+      exit 1
+    fi
+    ENV_ARGS+=(OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="secretref:$LIVE_KEY_SECRET")
   fi
   UPDATE_ARGS=(
     --image "$IMAGE"
@@ -150,15 +195,8 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
     UPDATE_ARGS+=(--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS)
   fi
   az containerapp update -n "$APP" -g "$RG" "${UPDATE_ARGS[@]}" -o none
-  if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
-    PREV_SECRET="$(az containerapp secret list -n "$APP" -g "$RG" \
-      --query "[?name=='oauth-enc-prev'].name" -o tsv)"
-    if [ -n "$PREV_SECRET" ]; then
-      az containerapp secret remove -n "$APP" -g "$RG" \
-        --secret-names oauth-enc-prev -o none
-    fi
-  fi
   echo "auth enabled; connect from Claude at https://$FQDN/mcp"
+  echo "Old versioned key secrets stay until scripts/cleanup-oauth-key-secret.sh confirms no active revision references them."
 else
   az containerapp update -n "$APP" -g "$RG" \
     --image "$IMAGE" \

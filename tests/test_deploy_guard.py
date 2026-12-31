@@ -76,17 +76,19 @@ if args[:3] == ["acr", "credential", "show"]:
     sys.exit(0)
 if args[:3] == ["acr", "repository", "show"]:
     sys.exit(1 if os.environ.get("AZ_IMAGE_MISSING") == "1" else 0)
-if args[:3] == ["containerapp", "secret", "list"]:
-    if os.environ.get("AZ_LIST_FAIL") == "1":
-        print("secret list failed", file=sys.stderr)
-        sys.exit(1)
-    if os.environ.get("AZ_PREV_SECRET") == "1":
-        print("oauth-enc-prev")
+if args[:3] == ["containerapp", "revision", "list"]:
+    if os.environ.get("AZ_ACTIVE_REVISION"):
+        print(os.environ["AZ_ACTIVE_REVISION"])
+    sys.exit(0)
+if args[:3] == ["containerapp", "revision", "show"]:
+    refs = [r for r in os.environ.get("AZ_ACTIVE_SECRET_REFS", "").split(",") if r]
+    env = [{"name": "AUTH_CLIENT_SECRET", "secretRef": ref} for ref in refs if ref == "auth-client-secret"]
+    for ref in refs:
+        if ref != "auth-client-secret":
+            env.append({"name": "OAUTH_STORAGE_ENCRYPTION_KEY", "secretRef": ref})
+    print(__import__("json").dumps({"properties": {"template": {"containers": [{"env": env}]}}}))
     sys.exit(0)
 if args[:3] == ["containerapp", "secret", "remove"]:
-    if os.environ.get("AZ_PREV_SECRET") != "1":
-        print("secret oauth-enc-prev was not found", file=sys.stderr)
-        sys.exit(1)
     if os.environ.get("AZ_REMOVE_FAIL") == "1":
         print("secret remove failed", file=sys.stderr)
         sys.exit(1)
@@ -198,9 +200,9 @@ class DeployGuardTests(unittest.TestCase):
         self.assertIn("--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS", auth_update)
         self.assertNotIn("--replace-env-vars", auth_update)
         self.assertNotIn("--secrets", auth_update)
-        self.assertIn("oauth-enc-key=<redacted>", calls[secret_idx])
+        self.assertIn("oauth-enc-key-testdeploytag=<redacted>", calls[secret_idx])
         self.assertIn("auth-client-secret=<redacted>", calls[secret_idx])
-        self.assertTrue(any(c.startswith("containerapp secret list") for c in calls))
+        self.assertIn("OAUTH_STORAGE_ENCRYPTION_KEY=secretref:oauth-enc-key-testdeploytag", auth_update)
         self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
         self.assertTrue(any("acrjarvismcp.azurecr.io/" in c and ":latest" not in c for c in calls))
 
@@ -219,13 +221,53 @@ class DeployGuardTests(unittest.TestCase):
 
     def test_previous_key_is_kept_when_set(self):
         r, calls = self.run_deploy(
-            {**AUTH_STORAGE, "OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS": "old-fernet-key"}
+            {
+                **AUTH_STORAGE,
+                "OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS": "old-fernet-key",
+                "AZ_ACTIVE_REVISION": "jarvis-trading-mcp--live",
+                "AZ_ACTIVE_SECRET_REFS": "auth-client-secret,oauth-enc-key-oldtag",
+            },
+            app_exists=True,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
         update = next(c for c in calls if c.startswith("containerapp update"))
-        self.assertIn("OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS=secretref:oauth-enc-prev", update)
         self.assertNotIn("--remove-env-vars", update)
+
+    def test_rotation_points_previous_at_the_live_key_secret(self):
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                "OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS": "old-fernet-key",
+                "AZ_ACTIVE_REVISION": "jarvis-trading-mcp--live",
+                "AZ_ACTIVE_SECRET_REFS": "auth-client-secret,oauth-enc-key-oldtag",
+            },
+            app_exists=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        secret = next(c for c in calls if c.startswith("containerapp secret set"))
+        self.assertIn("oauth-enc-key-testdeploytag=<redacted>", secret)
+        self.assertNotIn("oauth-enc-key-oldtag=", secret)
+        self.assertNotIn("auth-client-secret=", secret)
+        update = next(c for c in calls if c.startswith("containerapp update"))
+        self.assertIn(
+            "OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS=secretref:oauth-enc-key-oldtag",
+            update,
+        )
+        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
+
+    def test_secret_set_never_targets_a_live_revision_secret(self):
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                "AZ_ACTIVE_REVISION": "jarvis-trading-mcp--live",
+                "AZ_ACTIVE_SECRET_REFS": "auth-client-secret,oauth-enc-key-testdeploytag",
+            },
+            app_exists=True,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
+        self.assertIn("referenced by an active revision", r.stderr)
 
     def test_dirty_tree_refuses_build(self):
         dirty = os.path.join(REPO, ".dirty-deploy-test")
@@ -246,31 +288,57 @@ class DeployGuardTests(unittest.TestCase):
         self.assertTrue(any(c.startswith("acr repository show") for c in calls))
         self.assertTrue(any("rollbacktag" in c for c in calls))
 
-    def test_absent_previous_secret_does_not_fail_deploy(self):
-        r, calls = self.run_deploy(AUTH_STORAGE)
+    def test_deploy_does_not_remove_old_key_secrets(self):
+        r, calls = self.run_deploy(AUTH_STORAGE, app_exists=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(any(c.startswith("containerapp secret list") for c in calls))
         self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
 
-    def test_present_previous_secret_is_removed_after_update(self):
-        r, calls = self.run_deploy({**AUTH_STORAGE, "AZ_PREV_SECRET": "1"})
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        update_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp update"))
-        remove_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp secret remove"))
-        self.assertGreater(remove_idx, update_idx)
+    def _run_cleanup(self, secret_name, extra):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "az-calls.log")
+            az = os.path.join(d, "az")
+            with open(az, "w") as f:
+                f.write(AZ_STUB)
+            os.chmod(az, os.stat(az).st_mode | stat.S_IEXEC)
+            env = dict(os.environ)
+            env["PATH"] = d + os.pathsep + env.get("PATH", "")
+            env["AZ_LOG"] = log
+            env.update(extra)
+            r = subprocess.run(
+                ["bash", os.path.join(REPO, "scripts/cleanup-oauth-key-secret.sh"), secret_name],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            calls = []
+            if os.path.exists(log):
+                with open(log) as f:
+                    calls = [line.rstrip("\n") for line in f if line.strip()]
+        return r, calls
 
-    def test_secret_list_failure_fails_deploy(self):
-        r, calls = self.run_deploy({**AUTH_STORAGE, "AZ_LIST_FAIL": "1"})
-        self.assertNotEqual(r.returncode, 0)
-        self.assertTrue(any(c.startswith("containerapp secret list") for c in calls))
-        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
-        self.assertNotIn("auth enabled", r.stdout)
-
-    def test_previous_secret_remove_error_fails_deploy(self):
-        r, calls = self.run_deploy(
-            {**AUTH_STORAGE, "AZ_PREV_SECRET": "1", "AZ_REMOVE_FAIL": "1"}
+    def test_cleanup_refuses_secret_referenced_by_active_revision(self):
+        r, calls = self._run_cleanup(
+            "oauth-enc-key-oldtag",
+            {
+                "AZ_ACTIVE_REVISION": "jarvis-trading-mcp--live",
+                "AZ_ACTIVE_SECRET_REFS": "oauth-enc-key-oldtag",
+            },
         )
         self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
+        self.assertIn("still references", r.stderr)
+
+    def test_cleanup_removes_unreferenced_versioned_secret(self):
+        r, calls = self._run_cleanup(
+            "oauth-enc-key-oldtag",
+            {
+                "AZ_ACTIVE_REVISION": "jarvis-trading-mcp--live",
+                "AZ_ACTIVE_SECRET_REFS": "oauth-enc-key-newtag",
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(any(c.startswith("containerapp secret remove") for c in calls))
 
     def test_missing_image_tag_stops_before_secrets(self):

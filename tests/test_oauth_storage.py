@@ -75,36 +75,56 @@ def start(extra):
 
 
 class FakeDownloader:
-    def __init__(self, data):
+    def __init__(self, data, etag):
         self._data = data
+        self.properties = type("BlobProperties", (), {"etag": etag})()
 
     async def readall(self):
         return self._data
 
 
 class FakeBlob:
-    def __init__(self, blobs, name, writable=True):
+    def __init__(self, blobs, name, writable=True, etags=None, metadata=None, after_download=None):
         self._blobs = blobs
         self._name = name
         self._writable = writable
+        self._etags = etags if etags is not None else {}
+        self._metadata = metadata if metadata is not None else {}
+        self._after_download = after_download
+
+    def _check_etag(self, etag, match_condition):
+        if match_condition == MatchConditions.IfNotModified and etag is not None:
+            if self._etags.get(self._name) != etag:
+                raise ResourceModifiedError("etag mismatch")
 
     async def download_blob(self):
         if self._name not in self._blobs:
             raise ResourceNotFoundError("missing blob")
-        return FakeDownloader(self._blobs[self._name])
+        self._etags.setdefault(self._name, "etag-0")
+        downloader = FakeDownloader(self._blobs[self._name], self._etags[self._name])
+        if self._after_download is not None:
+            self._after_download(self._name)
+        return downloader
 
-    async def upload_blob(self, data, overwrite=True):
+    async def upload_blob(self, data, overwrite=True, metadata=None, etag=None, match_condition=None):
         if not self._writable:
             err = ResourceNotFoundError("read only")
             err.status_code = 403
             raise err
+        self._check_etag(etag, match_condition)
         payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
         self._blobs[self._name] = bytes(payload)
+        self._etags[self._name] = f"etag-{time.time_ns()}"
+        if metadata is not None:
+            self._metadata[self._name] = dict(metadata)
 
-    async def delete_blob(self):
+    async def delete_blob(self, etag=None, match_condition=None):
         if self._name not in self._blobs:
             raise ResourceNotFoundError("missing blob")
+        self._check_etag(etag, match_condition)
         del self._blobs[self._name]
+        self._etags.pop(self._name, None)
+        self._metadata.pop(self._name, None)
 
 
 class SyncDownloader:
@@ -159,8 +179,9 @@ class SyncFakeBlob(FakeBlob):
 
 
 class FakeBlobName:
-    def __init__(self, name):
+    def __init__(self, name, metadata=None):
         self.name = name
+        self.metadata = metadata or {}
 
 
 class FakeContainer:
@@ -169,6 +190,7 @@ class FakeContainer:
     def __init__(self, writable=True):
         self.blobs = {}
         self.etags = {}
+        self.metadata = {}
         self.writable = writable
         self.missing = False
         self.after_download = None
@@ -179,12 +201,19 @@ class FakeContainer:
         return {"name": "oauth-state"}
 
     def get_blob_client(self, name):
-        return FakeBlob(self.blobs, name, writable=self.writable)
+        return FakeBlob(
+            self.blobs,
+            name,
+            writable=self.writable,
+            etags=self.etags,
+            metadata=self.metadata,
+            after_download=self.after_download,
+        )
 
-    async def list_blobs(self, name_starts_with=""):
+    async def list_blobs(self, name_starts_with="", include=None):
         for name in list(self.blobs):
             if name.startswith(name_starts_with):
-                yield FakeBlobName(name)
+                yield FakeBlobName(name, self.metadata.get(name))
 
 
 class SyncFakeContainer(FakeContainer):
@@ -202,10 +231,10 @@ class SyncFakeContainer(FakeContainer):
             after_download=self.after_download,
         )
 
-    def list_blobs(self, name_starts_with=""):
+    def list_blobs(self, name_starts_with="", include=None):
         for name in list(self.blobs):
             if name.startswith(name_starts_with):
-                yield FakeBlobName(name)
+                yield FakeBlobName(name, self.metadata.get(name))
 
 
 class LoopBoundContainer(FakeContainer):
@@ -500,6 +529,10 @@ class SanitizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(got, {"k": key})
         self.assertTrue(AzureBlobSanitizationStrategy.sanitize("H_abc").startswith("H_"))
         self.assertNotEqual(AzureBlobSanitizationStrategy.sanitize("H_abc"), "H_abc")
+        listed = await store.keys(collection="mcp-jti-mappings")
+        self.assertEqual(sorted(listed), sorted(keys))
+        for key in listed:
+            self.assertEqual(await store.get(key, collection="mcp-jti-mappings"), {"k": key})
 
 
 class OAuthStorageStartupTests(unittest.TestCase):
@@ -921,6 +954,44 @@ class SimulatedRestartTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(rewritten, 1)
         self.assertIn("skipped 1", "\n".join(logs.output))
         self.assertIn("mcp-oauth-proxy-clients/bad.json", sync.blobs)
+
+    async def test_expired_get_delete_is_conditional_on_etag(self):
+        container = FakeContainer()
+        store = AzureBlobStore(container_client=container)
+        await store.put(
+            "code-1",
+            {"code": "code-1"},
+            collection="mcp-authorization-codes",
+            ttl=0.01,
+        )
+        await asyncio.sleep(0.05)
+        name = next(iter(container.blobs))
+
+        def bump(blob_name):
+            if blob_name == name:
+                container.etags[blob_name] = "etag-changed"
+
+        container.after_download = bump
+        self.assertIsNone(await store.get("code-1", collection="mcp-authorization-codes"))
+        self.assertIn(name, container.blobs)
+
+    def test_canary_412_retries_then_warns_if_still_on_previous_key(self):
+        container = SyncFakeContainer()
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth", "oauth-state", FERNET_KEY_OLD, container_client=container
+        )
+        canary_name = "_meta/encryption-canary.json"
+        before = container.blobs[canary_name]
+
+        def bump(name):
+            if name == canary_name:
+                container.etags[name] = f"etag-changed-{time.time_ns()}"
+
+        container.after_download = bump
+        with self.assertLogs("friend_mcp.oauth_storage", level="WARNING") as logs:
+            OAuthClientStorage.reencrypt(FERNET_KEY, FERNET_KEY_OLD, container_client=container)
+        self.assertEqual(container.blobs[canary_name], before)
+        self.assertIn("canary stays on the previous key", "\n".join(logs.output))
 
     def test_concurrent_canary_write_succeeds_after_reverify(self):
         container = SyncFakeContainer()

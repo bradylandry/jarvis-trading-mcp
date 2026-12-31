@@ -39,6 +39,11 @@ from collections.abc import Mapping, Sequence
 from typing import Any, SupportsFloat
 
 from azure.core import MatchConditions
+from azure.core.exceptions import ResourceNotFoundError
+from azure.identity import DefaultAzureCredential as SyncDefaultAzureCredential
+from azure.identity.aio import DefaultAzureCredential
+from azure.storage.blob import BlobServiceClient
+from azure.storage.blob.aio import BlobServiceClient as AsyncBlobServiceClient
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from fastmcp.server.auth.providers.azure import AzureProvider
 from key_value.aio.protocols.key_value import AsyncKeyValue
@@ -58,6 +63,7 @@ _CANARY_BLOB = "_meta/encryption-canary.json"
 _CANARY_PAYLOAD = {"canary": "jarvis-oauth-storage", "v": 1}
 _CLIENT_COLLECTION = "mcp-oauth-proxy-clients"
 _REFRESH_LOCK_LIMIT = 256
+_KEY_METADATA = "oauth_key"
 
 
 class AzureBlobSanitizationStrategy:
@@ -148,10 +154,8 @@ class AzureBlobStore:
                 return
             self._loop = loop
             if self._container_client is None:
-                from azure.storage.blob.aio import BlobServiceClient
-
                 account_url = self._endpoint or f"https://{self._account_name}.blob.core.windows.net"
-                service = BlobServiceClient(
+                service = AsyncBlobServiceClient(
                     account_url=account_url,
                     credential=self._credential,
                     retry_total=2,
@@ -180,27 +184,42 @@ class AzureBlobStore:
             return None, None
         return value, ttl
 
-    async def _read_blob(self, name: str) -> bytes | None:
-        from azure.core.exceptions import ResourceNotFoundError
-
+    async def _read_blob(self, name: str) -> tuple[bytes, str | None] | None:
         blob = self._container_client.get_blob_client(name)
         try:
             downloader = await blob.download_blob()
             payload = await downloader.readall()
         except ResourceNotFoundError:
             return None
-        return payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode("utf-8")
+        raw = payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode("utf-8")
+        props = getattr(downloader, "properties", None)
+        etag = getattr(props, "etag", None) if props is not None else None
+        return raw, etag
+
+    async def _delete_if_unchanged(self, name: str, etag: str | None) -> None:
+        if not etag:
+            return
+        blob = self._container_client.get_blob_client(name)
+        try:
+            await blob.delete_blob(etag=etag, match_condition=MatchConditions.IfNotModified)
+        except ResourceNotFoundError:
+            return
+        except Exception as exc:
+            if type(exc).__name__ == "ResourceModifiedError":
+                return
+            raise
 
     async def get(self, key: str, *, collection: str | None = None) -> dict[str, Any] | None:
         await self.setup()
         collection = self._collection(collection)
         name = self._blob_name(collection=collection, key=key)
-        payload = await self._read_blob(name)
-        if payload is None:
+        read = await self._read_blob(name)
+        if read is None:
             return None
+        payload, etag = read
         value, _ttl = self._decode(payload)
         if value is None:
-            await self.delete(key, collection=collection)
+            await self._delete_if_unchanged(name, etag)
             return None
         return value
 
@@ -209,12 +228,14 @@ class AzureBlobStore:
     ) -> tuple[dict[str, Any] | None, float | None]:
         await self.setup()
         collection = self._collection(collection)
-        payload = await self._read_blob(self._blob_name(collection=collection, key=key))
-        if payload is None:
+        name = self._blob_name(collection=collection, key=key)
+        read = await self._read_blob(name)
+        if read is None:
             return None, None
+        payload, etag = read
         value, ttl = self._decode(payload)
         if value is None:
-            await self.delete(key, collection=collection)
+            await self._delete_if_unchanged(name, etag)
             return None, None
         return value, ttl
 
@@ -229,11 +250,13 @@ class AzureBlobStore:
         await self.setup()
         collection = self._collection(collection)
         blob = self._container_client.get_blob_client(self._blob_name(collection=collection, key=key))
-        await blob.upload_blob(self._encode(value, ttl), overwrite=True)
+        await blob.upload_blob(
+            self._encode(value, ttl),
+            overwrite=True,
+            metadata={_KEY_METADATA: base64.b64encode(key.encode("utf-8")).decode("ascii")},
+        )
 
     async def delete(self, key: str, *, collection: str | None = None) -> bool:
-        from azure.core.exceptions import ResourceNotFoundError
-
         await self.setup()
         collection = self._collection(collection)
         blob = self._container_client.get_blob_client(self._blob_name(collection=collection, key=key))
@@ -276,14 +299,21 @@ class AzureBlobStore:
         collection = self._collection(collection)
         prefix = f"{AzureBlobSanitizationStrategy.sanitize(collection)}/"
         found: list[str] = []
-        async for blob in self._container_client.list_blobs(name_starts_with=prefix):
+        async for blob in self._container_client.list_blobs(
+            name_starts_with=prefix, include=["metadata"]
+        ):
             name = blob.name if hasattr(blob, "name") else str(blob)
             if not name.endswith(".json"):
                 continue
-            found.append(name[len(prefix) : -5])
+            metadata = getattr(blob, "metadata", None) or {}
+            encoded = metadata.get(_KEY_METADATA)
+            if not encoded:
+                continue
+            found.append(base64.b64decode(encoded).decode("utf-8"))
             if limit is not None and len(found) >= limit:
                 break
         return found
+
 
 class RefreshSerializedAzureProvider(AzureProvider):
     """AzureProvider that serializes refresh-token exchange per refresh token.
@@ -411,8 +441,6 @@ class OAuthClientStorage:
     @staticmethod
     def azure_blob_store(account_name: str, container_name: str) -> AzureBlobStore:
         """Azure Blob backend authenticated with async DefaultAzureCredential."""
-        from azure.identity.aio import DefaultAzureCredential
-
         return AzureBlobStore(
             account_name=account_name,
             container_name=container_name,
@@ -473,16 +501,12 @@ class OAuthClientStorage:
         Uses the sync SDK so the later async store is not bound to a short-lived
         event loop. A wrong key or a read-only role fails startup.
         """
-        from azure.core.exceptions import ResourceNotFoundError
-        from azure.identity import DefaultAzureCredential
-        from azure.storage.blob import BlobServiceClient
-
         fernet = OAuthClientStorage.fernet_bundle(encryption_key, previous_key)
         credential = None
         service = None
         try:
             if container_client is None:
-                credential = DefaultAzureCredential()
+                credential = SyncDefaultAzureCredential()
                 service = BlobServiceClient(
                     account_url=f"https://{account_name}.blob.core.windows.net",
                     credential=credential,
@@ -529,10 +553,7 @@ class OAuthClientStorage:
         """Return a sync container client and the resources to close."""
         if container_client is not None:
             return container_client, None, None
-        from azure.identity import DefaultAzureCredential
-        from azure.storage.blob import BlobServiceClient
-
-        credential = DefaultAzureCredential()
+        credential = SyncDefaultAzureCredential()
         service = BlobServiceClient(
             account_url=f"https://{account_name}.blob.core.windows.net",
             credential=credential,
@@ -611,13 +632,12 @@ class OAuthClientStorage:
                     continue
                 if expired:
                     etag = OAuthClientStorage._blob_etag(downloader)
+                    if not etag:
+                        continue
                     try:
-                        if etag:
-                            blob_client.delete_blob(
-                                etag=etag, match_condition=MatchConditions.IfNotModified
-                            )
-                        else:
-                            blob_client.delete_blob()
+                        blob_client.delete_blob(
+                            etag=etag, match_condition=MatchConditions.IfNotModified
+                        )
                     except Exception as exc:
                         if type(exc).__name__ in {
                             "ResourceNotFoundError",
@@ -743,50 +763,73 @@ class OAuthClientStorage:
         return "conflict"
 
     @staticmethod
+    def _canary_on_current_key(writer: MultiFernet, payload: bytes) -> bool:
+        try:
+            OAuthClientStorage._decrypt_canary(writer, payload)
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
     def _rewrite_canary_after_pass(client: Any, reader: MultiFernet, writer: MultiFernet) -> None:
         """Rewrite the canary under the current key after a complete data pass."""
         canary = client.get_blob_client(_CANARY_BLOB)
-        try:
-            downloader = canary.download_blob()
-            existing = downloader.readall()
-        except Exception as exc:
-            if type(exc).__name__ != "ResourceNotFoundError":
-                raise
+        for _attempt in range(3):
             try:
-                canary.upload_blob(
-                    OAuthClientStorage._encrypt_canary(writer), overwrite=False
-                )
-            except Exception as create_exc:
-                if type(create_exc).__name__ not in {
+                downloader = canary.download_blob()
+                existing = downloader.readall()
+            except Exception as exc:
+                if type(exc).__name__ != "ResourceNotFoundError":
+                    raise
+                try:
+                    canary.upload_blob(
+                        OAuthClientStorage._encrypt_canary(writer), overwrite=False
+                    )
+                    return
+                except Exception as create_exc:
+                    if type(create_exc).__name__ not in {
+                        "ResourceExistsError",
+                        "ResourceModifiedError",
+                    }:
+                        raise
+                    continue
+            OAuthClientStorage._decrypt_canary(reader, existing)
+            if OAuthClientStorage._canary_on_current_key(writer, existing):
+                return
+            etag = OAuthClientStorage._blob_etag(downloader)
+            try:
+                if etag:
+                    canary.upload_blob(
+                        OAuthClientStorage._encrypt_canary(writer),
+                        overwrite=True,
+                        etag=etag,
+                        match_condition=MatchConditions.IfNotModified,
+                    )
+                else:
+                    canary.upload_blob(
+                        OAuthClientStorage._encrypt_canary(writer), overwrite=True
+                    )
+                return
+            except Exception as upload_exc:
+                if type(upload_exc).__name__ not in {
                     "ResourceExistsError",
                     "ResourceModifiedError",
+                    "ResourceNotFoundError",
                 }:
                     raise
-                existing = canary.download_blob().readall()
-                OAuthClientStorage._decrypt_canary(reader, existing)
-            return
-        OAuthClientStorage._decrypt_canary(reader, existing)
-        etag = OAuthClientStorage._blob_etag(downloader)
         try:
-            if etag:
-                canary.upload_blob(
-                    OAuthClientStorage._encrypt_canary(writer),
-                    overwrite=True,
-                    etag=etag,
-                    match_condition=MatchConditions.IfNotModified,
-                )
-            else:
-                canary.upload_blob(
-                    OAuthClientStorage._encrypt_canary(writer), overwrite=True
-                )
-        except Exception as exc:
-            if type(exc).__name__ not in {
-                "ResourceExistsError",
-                "ResourceModifiedError",
-            }:
-                raise
             current = canary.download_blob().readall()
-            OAuthClientStorage._decrypt_canary(reader, current)
+        except Exception as exc:
+            if type(exc).__name__ == "ResourceNotFoundError":
+                logger.warning(
+                    "OAuth storage re-encrypt canary stays on the previous key"
+                )
+                return
+            raise
+        if not OAuthClientStorage._canary_on_current_key(writer, current):
+            logger.warning(
+                "OAuth storage re-encrypt canary stays on the previous key"
+            )
 
     @staticmethod
     def build(*, probe: bool | None = None, container_client: Any = None) -> AsyncKeyValue | None:
