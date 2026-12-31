@@ -21,8 +21,8 @@ Azure Files is not used. SMB locking is a poor fit for this OAuth state, and
 SQLite must never be placed on a Files share. Blob needs no volume mount.
 
 JWT signing still derives from `AUTH_CLIENT_SECRET`. Leave that secret
-unchanged. Durable storage uses a separate Fernet key. Rotate that key with
-`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` and the re-encrypt step below.
+unchanged. Durable storage uses a separate Fernet key. Rotate that key by
+setting `ROTATE_OAUTH_KEY=1` and following the re-encrypt steps below.
 
 The helper lives in `friend_mcp/oauth_storage.py` so vault-mcp can reuse it.
 
@@ -205,9 +205,11 @@ already rewritten under the lost key, delete `_meta/encryption-canary.json`
 only after restoring a key that can decrypt the data blobs, or accept that
 users must sign in again.
 
-**New key deployed without `_PREVIOUS`.** Startup fails on the canary. Either
-put the old key back in `_PREVIOUS` and redeploy, or delete the canary and
-accept a forced sign-in. Deleting the canary does not re-encrypt old blobs.
+**New key deployed without rotation.** Startup fails on the canary. Redeploy
+with the new key and `ROTATE_OAUTH_KEY=1`, the same flow as rollback below,
+so the revision can still read blobs written under the old key. Or delete
+the canary and accept a forced sign-in. Deleting the canary does not
+re-encrypt old blobs.
 
 **Rollback after rotation.** Set `IMAGE_TAG` to the previous image tag so
 `deploy.sh` redeploys that image without rebuilding. Set

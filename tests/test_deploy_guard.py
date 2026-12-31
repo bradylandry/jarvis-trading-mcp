@@ -103,6 +103,9 @@ if args[:3] == ["containerapp", "revision", "list"]:
             print(name)
     sys.exit(0)
 if args[:3] == ["containerapp", "revision", "show"]:
+    if os.environ.get("AZ_REVISION_SHOW_FAIL") == "1":
+        print("revision show failed", file=sys.stderr)
+        sys.exit(1)
     rev = args[args.index("--revision") + 1]
     raw = os.environ.get("AZ_REVISION_REFS", "")
     refs = []
@@ -377,6 +380,60 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
         self.assertIn("no OAuth key secret", r.stderr)
+
+    def test_changed_key_without_rotate_is_refused(self):
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET_NEW,
+                **self.live_env(KEY_SECRET),
+            },
+            app_exists=True,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
+        self.assertIn("ROTATE_OAUTH_KEY=1", r.stderr)
+
+    def test_finish_rotation_refuses_while_old_revision_is_active(self):
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET_NEW,
+                "AZ_ACTIVE_REVISIONS": "rev-old rev-new",
+                "AZ_TRAFFIC_REVISION": "rev-new",
+                "AZ_LATEST_READY": "rev-new",
+                "AZ_REVISION_REFS": "rev-old=" + KEY_SECRET + ";rev-new=" + KEY_SECRET_NEW,
+                "AZ_EXISTING_SECRETS": KEY_SECRET + " " + KEY_SECRET_NEW + " " + AUTH_SECRET,
+            },
+            app_exists=True,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
+        self.assertIn("finish the overlap first", r.stderr)
+
+    def test_failed_revision_show_prints_one_line_and_stops(self):
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                **self.live_env(KEY_SECRET),
+                "AZ_REVISION_SHOW_FAIL": "1",
+            },
+            app_exists=True,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
+        self.assertIn("could not read revision", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotIn("Traceback", r.stdout)
+
+    def test_canary_recovery_docs_use_rotate_flow(self):
+        docs = os.path.join(REPO, "docs/oauth-durable-storage.md")
+        with open(docs) as f:
+            text = f.read()
+        recovery = text.split("**New key deployed without rotation.**", 1)[1].split("**Rollback", 1)[0]
+        self.assertIn("ROTATE_OAUTH_KEY=1", recovery)
+        self.assertNotIn("_PREVIOUS", recovery)
+        self.assertIn("ROTATE_OAUTH_KEY=1", text.split("## Runtime behaviour", 1)[0])
 
     def test_changed_client_secret_gets_a_new_name(self):
         r, calls = self.run_deploy(

@@ -147,15 +147,21 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
     --query "[?properties.active].name" -o tsv)"
   while IFS= read -r rev; do
     [ -z "$rev" ] && continue
-    KEY_REF="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json \
-      | python3 -c '
+    if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json)"; then
+      echo "refusing to deploy: could not read revision $rev." >&2
+      exit 1
+    fi
+    if ! KEY_REF="$(printf '%s' "$REV_JSON" | python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
 envs = (((doc.get("properties") or {}).get("template") or {}).get("containers") or [{}])[0].get("env") or []
 for item in envs:
     if item.get("name") == "OAUTH_STORAGE_ENCRYPTION_KEY" and item.get("secretRef"):
         print(item["secretRef"])
-')"
+' 2>/dev/null)"; then
+      echo "refusing to deploy: could not read the OAuth key secret for revision $rev." >&2
+      exit 1
+    fi
     if [ -n "$KEY_REF" ]; then
       if [ -z "$KEY_SECRETS" ]; then
         KEY_SECRETS="$KEY_REF"
@@ -178,6 +184,17 @@ for item in envs:
       echo "refusing to rotate: the revision serving traffic has no OAuth key secret." >&2
       exit 1
     fi
+  elif [ -n "$LIVE_KEY_SECRET" ] && [ "$LIVE_KEY_SECRET" != "$KEY_SECRET" ]; then
+    echo "refusing to deploy: the OAuth key changed; set ROTATE_OAUTH_KEY=1 so the new revision can still read the previous key." >&2
+    exit 1
+  elif [ "$ROTATE_OAUTH_KEY" != "1" ]; then
+    while IFS= read -r key_ref; do
+      [ -z "$key_ref" ] && continue
+      if [ "$key_ref" != "$KEY_SECRET" ]; then
+        echo "refusing to finish rotation: another active revision still references a different OAuth key secret; finish the overlap first." >&2
+        exit 1
+      fi
+    done <<< "$KEY_SECRETS"
   fi
 
   EXISTING_SECRETS="$(az containerapp secret list -n "$APP" -g "$RG" --query "[].name" -o tsv)"
