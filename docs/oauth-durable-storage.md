@@ -216,16 +216,36 @@ that secret remains. Delete `_meta/encryption-canary.json` only after
 restoring a key that can decrypt the data blobs, or accept that users must
 sign in again. Then follow rotation steps 4 and 5.
 
-**New key deployed without rotation.** Startup fails on the canary. Redeploy
-with the new key and `ROTATE_OAUTH_KEY=1`, so the revision can still read
-blobs written under the old key. Then follow rotation steps 4 and 5. Or
-delete the canary and accept a forced sign-in. Deleting the canary does not
-re-encrypt old blobs.
+**New key deployed without rotation.** `deploy.sh` now refuses a changed key
+without `ROTATE_OAUTH_KEY=1`, so this state comes from a manual or legacy
+deploy. Startup fails on the canary. If more than one active revision still
+references a different key secret, deactivate the failed new-key revision
+first; `ROTATE_OAUTH_KEY=1` is refused while two key secrets are active:
+
+```bash
+az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --query "[?properties.active].name" -o tsv
+az containerapp revision deactivate -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --revision "<failed-new-key-revision>"
+```
+
+Then redeploy with the new key and `ROTATE_OAUTH_KEY=1`, so the revision can
+still read blobs written under the old key. Then follow rotation steps 4 and
+5. Or delete the canary and accept a forced sign-in. Deleting the canary
+does not re-encrypt old blobs.
 
 **Rollback after rotation.** If more than one active revision still
 references a different key secret, deactivate the extra revision first;
-`ROTATE_OAUTH_KEY=1` is refused while two key secrets are active. Set
-`IMAGE_TAG` to the previous image tag so `deploy.sh` redeploys that image
+`ROTATE_OAUTH_KEY=1` is refused while two key secrets are active:
+
+```bash
+az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --query "[?properties.active].name" -o tsv
+az containerapp revision deactivate -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --revision "<extra-revision>"
+```
+
+Set `IMAGE_TAG` to the previous image tag so `deploy.sh` redeploys that image
 without rebuilding. Set `OAUTH_STORAGE_ENCRYPTION_KEY` to the old key and
 `ROTATE_OAUTH_KEY=1`, so the rollback revision can still read blobs written
 under the newer key. Restart after the newer revision is gone, then rerun

@@ -439,9 +439,13 @@ class DeployGuardTests(unittest.TestCase):
         self.assertIn("ROTATE_OAUTH_KEY=1", recovery)
         self.assertNotIn("_PREVIOUS", recovery)
         self.assertNotIn("same flow as rollback", recovery)
+        self.assertIn("deactivate the failed new-key revision", recovery)
+        self.assertIn("revision deactivate", recovery)
+        self.assertIn("manual or legacy", recovery)
         rollback = text.split("**Rollback after rotation.**", 1)[1].split("## Local development", 1)[0]
         self.assertIn("ROTATE_OAUTH_KEY=1", rollback)
         self.assertIn("IMAGE_TAG", rollback)
+        self.assertIn("revision deactivate", rollback)
         self.assertIn("ROTATE_OAUTH_KEY=1", text.split("## Runtime behaviour", 1)[0])
 
     def test_changed_client_secret_gets_a_new_name(self):
