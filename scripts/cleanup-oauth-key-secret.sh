@@ -25,8 +25,11 @@ REVISIONS="$(az containerapp revision list -n "$APP" -g "$RG" --all \
   --query "[].name" -o tsv)"
 while IFS= read -r rev; do
   [ -z "$rev" ] && continue
-  REV_REFS="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json \
-    | python3 -c '
+  if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json)"; then
+    echo "refusing to remove $SECRET_NAME: could not read revision $rev." >&2
+    exit 1
+  fi
+  if ! REV_REFS="$(printf '%s' "$REV_JSON" | python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
 envs = (((doc.get("properties") or {}).get("template") or {}).get("containers") or [{}])[0].get("env") or []
@@ -34,7 +37,10 @@ for item in envs:
     ref = item.get("secretRef")
     if ref:
         print(ref)
-')"
+' 2>/dev/null)"; then
+    echo "refusing to remove $SECRET_NAME: could not read secret references for revision $rev." >&2
+    exit 1
+  fi
   if printf '%s\n' "$REV_REFS" | grep -qx "$SECRET_NAME"; then
     echo "refusing to remove $SECRET_NAME: revision $rev still references it." >&2
     exit 1

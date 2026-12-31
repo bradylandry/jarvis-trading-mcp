@@ -82,8 +82,11 @@ an earlier image-only revision.
 `JARVIS_*`, and the durable OAuth storage settings.
 
 When `ROTATE_OAUTH_KEY` is unset, `deploy.sh` removes
-`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. It does not remove old key secrets.
-Do not pass `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to `deploy.sh`.
+`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. It refuses a changed Fernet key
+unless `ROTATE_OAUTH_KEY=1`, and it refuses that finish step while another
+active revision still references a different key secret. It does not remove
+old key secrets. Do not pass `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to
+`deploy.sh`.
 
 Each deploy names the Fernet key secret
 `oauth-enc-key-<first 12 hex of sha256(key)>` and the client secret
@@ -99,7 +102,8 @@ scripts/cleanup-oauth-key-secret.sh auth-client-secret-<12 hex>
 ```
 
 That script accepts only those name patterns and refuses to remove a secret
-while any revision, active or inactive, still references it.
+while any revision, active or inactive, still references it. A failed
+revision read stops with a one-line error and does not remove the secret.
 
 ## One-time Azure setup
 
@@ -150,10 +154,12 @@ RBAC assignments can take several minutes to apply.
 2. Set `OAUTH_STORAGE_ENCRYPTION_KEY` to the new key and `ROTATE_OAUTH_KEY=1`.
    Do not pass `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. Deploy reads the
    previous key from the secret used by the revision serving traffic.
-3. Redeploy. The same image tag is fine. Startup verifies the canary,
-   re-encrypts every readable blob under the new key, then rewrites the
-   canary last. Undecryptable blobs are skipped and counted in the log.
-   Reads still succeed with either key until that pass finishes.
+3. Redeploy. The same image tag is fine. Deploy refuses this step if active
+   revisions already reference more than one key secret; finish or roll back
+   the earlier rotation first. Startup verifies the canary, re-encrypts every
+   readable blob under the new key, then rewrites the canary last.
+   Undecryptable blobs are skipped and counted in the log. Reads still
+   succeed with either key until that pass finishes.
 4. While the old revision is still serving, it has only the old key.
    Entries already rewritten under the new key look missing to that
    revision, so some requests can fail during the overlap. The old revision
@@ -181,9 +187,10 @@ az containerapp logs show -n jarvis-trading-mcp -g rg-jarvis-mcp \
    If that warning is present, restart the new revision again and recheck.
    Do not continue to step 5 while the warning is still in the logs.
 5. Rerun `deploy.sh` without `ROTATE_OAUTH_KEY`. The same image tag is fine.
-   The script removes the previous env var and leaves old fingerprint
-   secrets in place. After no revision, active or inactive, references an
-   old secret, remove it with
+   Deploy refuses this step while another active revision still references a
+   different key secret. The script removes the previous env var and leaves
+   old fingerprint secrets in place. After no revision, active or inactive,
+   references an old secret, remove it with
    `scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<old fingerprint>`.
 
 Removing `_PREVIOUS` before that restart and re-encrypt pass finishes makes
@@ -199,24 +206,31 @@ normal build refuses a dirty working tree.
 The canary is `_meta/encryption-canary.json`. Production refuses to start if
 it cannot be decrypted with the configured keys.
 
-**Lost current key, old key still known.** Set the old key as
-`OAUTH_STORAGE_ENCRYPTION_KEY` and do not invent a new one. If the canary was
-already rewritten under the lost key, delete `_meta/encryption-canary.json`
-only after restoring a key that can decrypt the data blobs, or accept that
-users must sign in again.
+**Lost current key, old key still known.** Deploy with the recovered old key
+as `OAUTH_STORAGE_ENCRYPTION_KEY` and `ROTATE_OAUTH_KEY=1`. Do not invent a
+new key. Deploying the recovered key without `ROTATE_OAUTH_KEY=1` is refused,
+because the serving revision still references the lost key's fingerprint
+secret. Deploy reads that live secret as `_PREVIOUS`. If the canary was
+already rewritten under the lost key, `_PREVIOUS` still decrypts it while
+that secret remains. Delete `_meta/encryption-canary.json` only after
+restoring a key that can decrypt the data blobs, or accept that users must
+sign in again. Then follow rotation steps 4 and 5.
 
 **New key deployed without rotation.** Startup fails on the canary. Redeploy
-with the new key and `ROTATE_OAUTH_KEY=1`, the same flow as rollback below,
-so the revision can still read blobs written under the old key. Or delete
-the canary and accept a forced sign-in. Deleting the canary does not
+with the new key and `ROTATE_OAUTH_KEY=1`, so the revision can still read
+blobs written under the old key. Then follow rotation steps 4 and 5. Or
+delete the canary and accept a forced sign-in. Deleting the canary does not
 re-encrypt old blobs.
 
-**Rollback after rotation.** Set `IMAGE_TAG` to the previous image tag so
-`deploy.sh` redeploys that image without rebuilding. Set
-`OAUTH_STORAGE_ENCRYPTION_KEY` to the old key and `ROTATE_OAUTH_KEY=1`, so
-the rollback revision can still read blobs written under the newer key.
-Restart after the newer revision is gone, then rerun without
-`ROTATE_OAUTH_KEY`. Rolling back to the old key alone fails the canary
+**Rollback after rotation.** If more than one active revision still
+references a different key secret, deactivate the extra revision first;
+`ROTATE_OAUTH_KEY=1` is refused while two key secrets are active. Set
+`IMAGE_TAG` to the previous image tag so `deploy.sh` redeploys that image
+without rebuilding. Set `OAUTH_STORAGE_ENCRYPTION_KEY` to the old key and
+`ROTATE_OAUTH_KEY=1`, so the rollback revision can still read blobs written
+under the newer key. Restart after the newer revision is gone, then rerun
+without `ROTATE_OAUTH_KEY`. Rolling back to the old key without
+`ROTATE_OAUTH_KEY=1` is refused, and that revision would fail the canary
 check.
 
 ## Local development

@@ -430,9 +430,18 @@ class DeployGuardTests(unittest.TestCase):
         docs = os.path.join(REPO, "docs/oauth-durable-storage.md")
         with open(docs) as f:
             text = f.read()
+        lost = text.split("**Lost current key, old key still known.**", 1)[1].split(
+            "**New key deployed without rotation.**", 1
+        )[0]
+        self.assertIn("ROTATE_OAUTH_KEY=1", lost)
+        self.assertIn("recovered", lost)
         recovery = text.split("**New key deployed without rotation.**", 1)[1].split("**Rollback", 1)[0]
         self.assertIn("ROTATE_OAUTH_KEY=1", recovery)
         self.assertNotIn("_PREVIOUS", recovery)
+        self.assertNotIn("same flow as rollback", recovery)
+        rollback = text.split("**Rollback after rotation.**", 1)[1].split("## Local development", 1)[0]
+        self.assertIn("ROTATE_OAUTH_KEY=1", rollback)
+        self.assertIn("IMAGE_TAG", rollback)
         self.assertIn("ROTATE_OAUTH_KEY=1", text.split("## Runtime behaviour", 1)[0])
 
     def test_changed_client_secret_gets_a_new_name(self):
@@ -517,6 +526,20 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("name must be", r.stderr)
+
+    def test_cleanup_failed_revision_show_prints_one_line_and_stops(self):
+        r, calls = self._run_cleanup(
+            KEY_SECRET,
+            {
+                "AZ_ALL_REVISIONS": "rev-live",
+                "AZ_REVISION_SHOW_FAIL": "1",
+            },
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
+        self.assertIn("could not read revision", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotIn("Traceback", r.stdout)
 
     def test_cleanup_removes_unreferenced_fingerprint_secret(self):
         r, calls = self._run_cleanup(
