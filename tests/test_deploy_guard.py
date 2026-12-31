@@ -77,6 +77,9 @@ if args[:3] == ["acr", "credential", "show"]:
 if args[:3] == ["acr", "repository", "show"]:
     sys.exit(1 if os.environ.get("AZ_IMAGE_MISSING") == "1" else 0)
 if args[:3] == ["containerapp", "secret", "list"]:
+    if os.environ.get("AZ_LIST_FAIL") == "1":
+        print("secret list failed", file=sys.stderr)
+        sys.exit(1)
     if os.environ.get("AZ_PREV_SECRET") == "1":
         print("oauth-enc-prev")
     sys.exit(0)
@@ -255,6 +258,13 @@ class DeployGuardTests(unittest.TestCase):
         update_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp update"))
         remove_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp secret remove"))
         self.assertGreater(remove_idx, update_idx)
+
+    def test_secret_list_failure_fails_deploy(self):
+        r, calls = self.run_deploy({**AUTH_STORAGE, "AZ_LIST_FAIL": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(any(c.startswith("containerapp secret list") for c in calls))
+        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
+        self.assertNotIn("auth enabled", r.stdout)
 
     def test_previous_secret_remove_error_fails_deploy(self):
         r, calls = self.run_deploy(

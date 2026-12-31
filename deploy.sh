@@ -151,8 +151,9 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   fi
   az containerapp update -n "$APP" -g "$RG" "${UPDATE_ARGS[@]}" -o none
   if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
-    if [ -n "$(az containerapp secret list -n "$APP" -g "$RG" \
-          --query "[?name=='oauth-enc-prev'].name" -o tsv)" ]; then
+    PREV_SECRET="$(az containerapp secret list -n "$APP" -g "$RG" \
+      --query "[?name=='oauth-enc-prev'].name" -o tsv)"
+    if [ -n "$PREV_SECRET" ]; then
       az containerapp secret remove -n "$APP" -g "$RG" \
         --secret-names oauth-enc-prev -o none
     fi

@@ -691,7 +691,7 @@ class OAuthClientStorage:
 
     @staticmethod
     def _reencrypt_blob(blob_client: Any, reader: MultiFernet, writer: MultiFernet) -> str:
-        """Rewrite one blob under the current key. Retry a 412 up to 3 times."""
+        """Rewrite one blob under the current key. Make up to 3 attempts on a 412."""
         for _attempt in range(3):
             try:
                 downloader = blob_client.download_blob()

@@ -50,9 +50,9 @@ client is created later on the server event loop:
    A blob deleted by the serving revision, or one corrupt blob, is skipped.
 5. If `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is set, re-encrypt every
    readable entry under the current key with a conditional ETag upload,
-   retrying a 412 up to 3 times, then rewrite the canary last. Undecryptable
+   making up to 3 attempts on a 412, then rewrite the canary last. Undecryptable
    blobs are skipped and counted. If a blob still conflicts after those
-   retries, the canary stays under the previous key.
+   attempts, the canary stays under the previous key.
 
 Do not put a lifecycle rule on the whole container. That would delete live
 client registrations. Expiry is stored on each blob and enforced on read and
@@ -155,9 +155,15 @@ NEW_REVISION=$(az containerapp show -n jarvis-trading-mcp -g rg-jarvis-mcp \
   --query properties.latestRevisionName -o tsv)
 az containerapp revision restart -n jarvis-trading-mcp -g rg-jarvis-mcp \
   --revision "$NEW_REVISION"
+az containerapp logs show -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --revision "$NEW_REVISION" --type console --tail 300 --format text
 ```
 
    The active list should contain only the new revision before that restart.
+   After the restart, check those logs for
+   `left N blobs unchanged after concurrent updates; canary stays on the previous key`.
+   If that warning is present, restart the new revision again and recheck.
+   Do not continue to step 5 while the warning is still in the logs.
 5. Rerun `deploy.sh` without `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. The
    script removes the previous env var, then removes the secret after the
    update if `oauth-enc-prev` is present.
