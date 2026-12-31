@@ -81,28 +81,25 @@ an earlier image-only revision.
 `--set-env-vars` merges. `--replace-env-vars` would drop `KEY_VAULT_URL`,
 `JARVIS_*`, and the durable OAuth storage settings.
 
-When `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is unset, `deploy.sh` removes
-that env var. It does not remove old key secrets.
+When `ROTATE_OAUTH_KEY` is unset, `deploy.sh` removes
+`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. It does not remove old key secrets.
+Do not pass `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to `deploy.sh`.
 
-Each deploy writes the current Fernet key to a versioned secret
-`oauth-enc-key-<tag>`, where `<tag>` is the image tag. The new revision
-points `OAUTH_STORAGE_ENCRYPTION_KEY` at that secret. `deploy.sh` refuses
-to `secret set` a name that an active revision already references, so a
-restart of the old revision keeps its own key. During rotation, set
-`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to a non-empty value. The rotation
-revision then reads `_PREVIOUS` from the key secret the active revision
-already uses.
+Each deploy names the Fernet key secret
+`oauth-enc-key-<first 12 hex of sha256(key)>` and the client secret
+`auth-client-secret-<first 12 hex of sha256(secret)>`. If that name already
+exists, `deploy.sh` reuses it and does not overwrite it. A changed client
+secret gets a new name. The new revision points at those fingerprint names.
 
-Remove an unused versioned key secret only with:
+Remove an unused fingerprint secret only with:
 
 ```bash
-scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<tag>
+scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<12 hex>
+scripts/cleanup-oauth-key-secret.sh auth-client-secret-<12 hex>
 ```
 
-That script refuses to remove the secret while any active revision still
-references it.
-
-`auth-client-secret` is written only when no active revision references it.
+That script accepts only those name patterns and refuses to remove a secret
+while any revision, active or inactive, still references it.
 
 ## One-time Azure setup
 
@@ -150,18 +147,20 @@ RBAC assignments can take several minutes to apply.
 ## Key rotation
 
 1. Generate a new Fernet key.
-2. Set `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to the current key and
-   `OAUTH_STORAGE_ENCRYPTION_KEY` to the new key.
-3. Redeploy with both values set. Startup verifies the canary, re-encrypts
-   every readable blob under the new key, then rewrites the canary last.
-   Undecryptable blobs are skipped and counted in the log. Reads still
-   succeed with either key until that pass finishes.
+2. Set `OAUTH_STORAGE_ENCRYPTION_KEY` to the new key and `ROTATE_OAUTH_KEY=1`.
+   Do not pass `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. Deploy reads the
+   previous key from the secret used by the revision serving traffic.
+3. Redeploy. The same image tag is fine. Startup verifies the canary,
+   re-encrypts every readable blob under the new key, then rewrites the
+   canary last. Undecryptable blobs are skipped and counted in the log.
+   Reads still succeed with either key until that pass finishes.
 4. While the old revision is still serving, it has only the old key.
    Entries already rewritten under the new key look missing to that
-   revision, so some requests can fail during the overlap. After the canary
-   moves to the new key, the old revision cannot restart. Confirm the old
-   revision is inactive, then restart the new revision so a final
-   re-encrypt pass catches writes the old revision made under the old key:
+   revision, so some requests can fail during the overlap. The old revision
+   can still restart, because its fingerprint secret was not overwritten.
+   Confirm the old revision is inactive, then restart the new revision so a
+   final re-encrypt pass catches writes the old revision made under the old
+   key:
 
 ```bash
 az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp --all \
@@ -181,10 +180,11 @@ az containerapp logs show -n jarvis-trading-mcp -g rg-jarvis-mcp \
    `left N blobs unchanged after concurrent updates; canary stays on the previous key`.
    If that warning is present, restart the new revision again and recheck.
    Do not continue to step 5 while the warning is still in the logs.
-5. Rerun `deploy.sh` without `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. The
-   script removes the previous env var and leaves old versioned key secrets
-   in place. After no active revision references an old secret, remove it
-   with `scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<old-tag>`.
+5. Rerun `deploy.sh` without `ROTATE_OAUTH_KEY`. The same image tag is fine.
+   The script removes the previous env var and leaves old fingerprint
+   secrets in place. After no revision, active or inactive, references an
+   old secret, remove it with
+   `scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<old fingerprint>`.
 
 Removing `_PREVIOUS` before that restart and re-encrypt pass finishes makes
 unread registrations and idle tokens undecryptable. Those clients must sign
@@ -210,11 +210,12 @@ put the old key back in `_PREVIOUS` and redeploy, or delete the canary and
 accept a forced sign-in. Deleting the canary does not re-encrypt old blobs.
 
 **Rollback after rotation.** Set `IMAGE_TAG` to the previous image tag so
-`deploy.sh` redeploys that image without rebuilding. Use the old key as
-`OAUTH_STORAGE_ENCRYPTION_KEY` and the newer key as `_PREVIOUS`, so the
-canary and re-encrypted blobs still decrypt. Restart after the newer
-revision is gone, then remove `_PREVIOUS`. Rolling back to the old key
-alone fails the canary check.
+`deploy.sh` redeploys that image without rebuilding. Set
+`OAUTH_STORAGE_ENCRYPTION_KEY` to the old key and `ROTATE_OAUTH_KEY=1`, so
+the rollback revision can still read blobs written under the newer key.
+Restart after the newer revision is gone, then rerun without
+`ROTATE_OAUTH_KEY`. Rolling back to the old key alone fails the canary
+check.
 
 ## Local development
 

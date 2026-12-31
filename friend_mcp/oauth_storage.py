@@ -585,6 +585,14 @@ class OAuthClientStorage:
         return etag
 
     @staticmethod
+    def _blob_metadata(downloader: Any) -> dict[str, str]:
+        props = getattr(downloader, "properties", None)
+        metadata = getattr(props, "metadata", None) if props is not None else None
+        if not isinstance(metadata, dict):
+            return {}
+        return {str(key): str(value) for key, value in metadata.items()}
+
+    @staticmethod
     def cleanup_expired(
         account_name: str | None = None,
         container_name: str | None = None,
@@ -740,6 +748,7 @@ class OAuthClientStorage:
                 "__encryption_version__": value.get("__encryption_version__", 1),
             }
             etag = OAuthClientStorage._blob_etag(downloader)
+            metadata = OAuthClientStorage._blob_metadata(downloader)
             try:
                 if etag:
                     blob_client.upload_blob(
@@ -747,11 +756,13 @@ class OAuthClientStorage:
                         overwrite=True,
                         etag=etag,
                         match_condition=MatchConditions.IfNotModified,
+                        metadata=metadata,
                     )
                 else:
                     blob_client.upload_blob(
                         json.dumps(data, separators=(",", ":")).encode("utf-8"),
                         overwrite=True,
+                        metadata=metadata,
                     )
             except Exception as exc:
                 if type(exc).__name__ == "ResourceNotFoundError":

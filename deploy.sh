@@ -28,8 +28,17 @@ AUTH_TENANT_ID="${AUTH_TENANT_ID:-}"               # landrycmd / personal Defaul
 OAUTH_STORAGE_ACCOUNT="${OAUTH_STORAGE_ACCOUNT:-}"
 OAUTH_STORAGE_CONTAINER="${OAUTH_STORAGE_CONTAINER:-oauth-state}"
 OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY:-}"
-OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS:-}"
+ROTATE_OAUTH_KEY="${ROTATE_OAUTH_KEY:-}"
 # --------------------
+
+if [ -n "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS:-}" ]; then
+  echo "do not pass OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS to deploy.sh; set ROTATE_OAUTH_KEY=1 and let deploy read the previous key from the live secret." >&2
+  exit 1
+fi
+if [ -n "$ROTATE_OAUTH_KEY" ] && [ "$ROTATE_OAUTH_KEY" != "1" ]; then
+  echo "ROTATE_OAUTH_KEY must be 1 when set." >&2
+  exit 1
+fi
 
 # Rollback: set IMAGE_TAG to an image already in the registry. That skips the build.
 if [ -n "${IMAGE_TAG:-}" ]; then
@@ -119,32 +128,27 @@ az containerapp registry set -n "$APP" -g "$RG" \
 # half-configured and a secret-only change still rolls out.
 # --set-env-vars merges. --replace-env-vars would drop KEY_VAULT_URL and JARVIS_*.
 if [ -n "$AUTH_CLIENT_ID" ]; then
-  KEY_TAG="$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
-  KEY_TAG="${KEY_TAG#-}"
-  KEY_TAG="${KEY_TAG%-}"
-  KEY_SECRET="oauth-enc-key-${KEY_TAG}"
-  if [ "${#KEY_SECRET}" -gt 63 ] || ! [[ "$KEY_SECRET" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]]; then
-    echo "refusing to deploy: versioned key secret name '$KEY_SECRET' is not a valid Container Apps secret name." >&2
-    exit 1
+  KEY_FP="$(printf '%s' "$OAUTH_STORAGE_ENCRYPTION_KEY" | sha256sum | cut -c1-12)"
+  AUTH_FP="$(printf '%s' "$AUTH_CLIENT_SECRET" | sha256sum | cut -c1-12)"
+  KEY_SECRET="oauth-enc-key-${KEY_FP}"
+  AUTH_SECRET="auth-client-secret-${AUTH_FP}"
+
+  LIVE_REV="$(az containerapp show -n "$APP" -g "$RG" \
+    --query properties.latestReadyRevisionName -o tsv)"
+  TRAFFIC_REV="$(az containerapp revision list -n "$APP" -g "$RG" \
+    --query "[?properties.trafficWeight>\`0\`].name | [0]" -o tsv)"
+  if [ -n "$TRAFFIC_REV" ]; then
+    LIVE_REV="$TRAFFIC_REV"
   fi
 
-  ACTIVE_REFS=""
+  KEY_SECRETS=""
   LIVE_KEY_SECRET=""
   ACTIVE_REVISIONS="$(az containerapp revision list -n "$APP" -g "$RG" \
     --query "[?properties.active].name" -o tsv)"
   while IFS= read -r rev; do
     [ -z "$rev" ] && continue
-    REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json)"
-    REV_REFS="$(printf '%s' "$REV_JSON" | python3 -c '
-import json, sys
-doc = json.load(sys.stdin)
-envs = (((doc.get("properties") or {}).get("template") or {}).get("containers") or [{}])[0].get("env") or []
-for item in envs:
-    ref = item.get("secretRef")
-    if ref:
-        print(ref)
-')"
-    KEY_REF="$(printf '%s' "$REV_JSON" | python3 -c '
+    KEY_REF="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json \
+      | python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
 envs = (((doc.get("properties") or {}).get("template") or {}).get("containers") or [{}])[0].get("env") or []
@@ -152,38 +156,53 @@ for item in envs:
     if item.get("name") == "OAUTH_STORAGE_ENCRYPTION_KEY" and item.get("secretRef"):
         print(item["secretRef"])
 ')"
-    ACTIVE_REFS="${ACTIVE_REFS}"$'\n'"${REV_REFS}"
     if [ -n "$KEY_REF" ]; then
-      LIVE_KEY_SECRET="$KEY_REF"
+      if [ -z "$KEY_SECRETS" ]; then
+        KEY_SECRETS="$KEY_REF"
+      elif ! printf '%s\n' "$KEY_SECRETS" | grep -qx "$KEY_REF"; then
+        KEY_SECRETS="${KEY_SECRETS}"$'\n'"${KEY_REF}"
+      fi
+      if [ "$rev" = "$LIVE_REV" ]; then
+        LIVE_KEY_SECRET="$KEY_REF"
+      fi
     fi
   done <<< "$ACTIVE_REVISIONS"
 
-  if printf '%s\n' "$ACTIVE_REFS" | grep -qx "$KEY_SECRET"; then
-    echo "refusing to deploy: secret $KEY_SECRET is referenced by an active revision; use a new image tag." >&2
-    exit 1
+  if [ "$ROTATE_OAUTH_KEY" = "1" ]; then
+    KEY_COUNT="$(printf '%s\n' "$KEY_SECRETS" | sed '/^$/d' | wc -l)"
+    if [ "$KEY_COUNT" -gt 1 ]; then
+      echo "refusing to rotate: active revisions reference more than one OAuth key secret; finish or roll back the earlier rotation first." >&2
+      exit 1
+    fi
+    if [ -z "$LIVE_KEY_SECRET" ]; then
+      echo "refusing to rotate: the revision serving traffic has no OAuth key secret." >&2
+      exit 1
+    fi
   fi
 
-  SECRET_ARGS=("$KEY_SECRET=$OAUTH_STORAGE_ENCRYPTION_KEY")
-  if ! printf '%s\n' "$ACTIVE_REFS" | grep -qx "auth-client-secret"; then
-    SECRET_ARGS+=(auth-client-secret="$AUTH_CLIENT_SECRET")
+  EXISTING_SECRETS="$(az containerapp secret list -n "$APP" -g "$RG" --query "[].name" -o tsv)"
+  SECRET_ARGS=()
+  if ! printf '%s\n' "$EXISTING_SECRETS" | grep -qx "$KEY_SECRET"; then
+    SECRET_ARGS+=("$KEY_SECRET=$OAUTH_STORAGE_ENCRYPTION_KEY")
   fi
-  az containerapp secret set -n "$APP" -g "$RG" --secrets "${SECRET_ARGS[@]}" -o none
+  if ! printf '%s\n' "$EXISTING_SECRETS" | grep -qx "$AUTH_SECRET"; then
+    SECRET_ARGS+=("$AUTH_SECRET=$AUTH_CLIENT_SECRET")
+  fi
+  if [ "${#SECRET_ARGS[@]}" -gt 0 ]; then
+    az containerapp secret set -n "$APP" -g "$RG" --secrets "${SECRET_ARGS[@]}" -o none
+  fi
 
   ENV_ARGS=(
     AUTH_CLIENT_ID="$AUTH_CLIENT_ID"
     AUTH_TENANT_ID="$AUTH_TENANT_ID"
     PUBLIC_BASE_URL="https://$FQDN"
-    AUTH_CLIENT_SECRET=secretref:auth-client-secret
+    AUTH_CLIENT_SECRET="secretref:$AUTH_SECRET"
     OAUTH_STORAGE_ACCOUNT="$OAUTH_STORAGE_ACCOUNT"
     OAUTH_STORAGE_CONTAINER="$OAUTH_STORAGE_CONTAINER"
     OAUTH_REQUIRE_DURABLE_STORAGE=1
     OAUTH_STORAGE_ENCRYPTION_KEY="secretref:$KEY_SECRET"
   )
-  if [ -n "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
-    if [ -z "$LIVE_KEY_SECRET" ]; then
-      echo "refusing to rotate: no active revision references a current OAuth key secret." >&2
-      exit 1
-    fi
+  if [ "$ROTATE_OAUTH_KEY" = "1" ]; then
     ENV_ARGS+=(OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="secretref:$LIVE_KEY_SECRET")
   fi
   UPDATE_ARGS=(
@@ -191,12 +210,12 @@ for item in envs:
     --revision-suffix "$REVISION_SUFFIX"
     --set-env-vars "${ENV_ARGS[@]}"
   )
-  if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
+  if [ "$ROTATE_OAUTH_KEY" != "1" ]; then
     UPDATE_ARGS+=(--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS)
   fi
   az containerapp update -n "$APP" -g "$RG" "${UPDATE_ARGS[@]}" -o none
   echo "auth enabled; connect from Claude at https://$FQDN/mcp"
-  echo "Old versioned key secrets stay until scripts/cleanup-oauth-key-secret.sh confirms no active revision references them."
+  echo "Old fingerprint secrets stay until scripts/cleanup-oauth-key-secret.sh confirms no revision references them."
 else
   az containerapp update -n "$APP" -g "$RG" \
     --image "$IMAGE" \

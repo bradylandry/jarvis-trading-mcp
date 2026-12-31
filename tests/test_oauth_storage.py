@@ -115,7 +115,10 @@ class FakeBlob:
         payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
         self._blobs[self._name] = bytes(payload)
         self._etags[self._name] = f"etag-{time.time_ns()}"
-        if metadata is not None:
+        # Azure Put Blob replaces metadata when the caller omits it.
+        if metadata is None:
+            self._metadata.pop(self._name, None)
+        else:
             self._metadata[self._name] = dict(metadata)
 
     async def delete_blob(self, etag=None, match_condition=None):
@@ -128,17 +131,17 @@ class FakeBlob:
 
 
 class SyncDownloader:
-    def __init__(self, data, etag):
+    def __init__(self, data, etag, metadata=None):
         self._data = data
-        self.properties = type("BlobProperties", (), {"etag": etag})()
+        self.properties = type("BlobProperties", (), {"etag": etag, "metadata": metadata or {}})()
 
     def readall(self):
         return self._data
 
 
 class SyncFakeBlob(FakeBlob):
-    def __init__(self, blobs, etags, name, writable=True, after_download=None):
-        super().__init__(blobs, name, writable=writable)
+    def __init__(self, blobs, etags, name, writable=True, after_download=None, metadata=None):
+        super().__init__(blobs, name, writable=writable, etags=etags, metadata=metadata)
         self._etags = etags
         self._after_download = after_download
 
@@ -151,12 +154,16 @@ class SyncFakeBlob(FakeBlob):
         if self._name not in self._blobs:
             raise ResourceNotFoundError("missing blob")
         self._etags.setdefault(self._name, "etag-0")
-        downloader = SyncDownloader(self._blobs[self._name], self._etags[self._name])
+        downloader = SyncDownloader(
+            self._blobs[self._name],
+            self._etags[self._name],
+            self._metadata.get(self._name),
+        )
         if self._after_download is not None:
             self._after_download(self._name)
         return downloader
 
-    def upload_blob(self, data, overwrite=True, etag=None, match_condition=None):
+    def upload_blob(self, data, overwrite=True, etag=None, match_condition=None, metadata=None):
         if not self._writable:
             err = ResourceNotFoundError("read only")
             err.status_code = 403
@@ -169,6 +176,10 @@ class SyncFakeBlob(FakeBlob):
         payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
         self._blobs[self._name] = bytes(payload)
         self._etags[self._name] = f"etag-{len(self._etags)}-{time.time_ns()}"
+        if metadata is None:
+            self._metadata.pop(self._name, None)
+        else:
+            self._metadata[self._name] = dict(metadata)
 
     def delete_blob(self, etag=None, match_condition=None):
         if self._name not in self._blobs:
@@ -176,6 +187,7 @@ class SyncFakeBlob(FakeBlob):
         self._check_etag(etag, match_condition)
         del self._blobs[self._name]
         self._etags.pop(self._name, None)
+        self._metadata.pop(self._name, None)
 
 
 class FakeBlobName:
@@ -229,6 +241,7 @@ class SyncFakeContainer(FakeContainer):
             name,
             writable=self.writable,
             after_download=self.after_download,
+            metadata=self.metadata,
         )
 
     def list_blobs(self, name_starts_with="", include=None):
@@ -729,16 +742,19 @@ class SimulatedRestartTests(unittest.IsolatedAsyncioTestCase):
         await wrapped_old.put("client-1", {"client_name": "rotate-me"}, collection="mcp-oauth-proxy-clients")
         sync = SyncFakeContainer()
         sync.blobs = dict(container.blobs)
+        sync.metadata = dict(container.metadata)
         rewritten = OAuthClientStorage.reencrypt(
             FERNET_KEY, FERNET_KEY_OLD, container_client=sync
         )
         self.assertGreaterEqual(rewritten, 1)
         container.blobs = dict(sync.blobs)
+        container.metadata = dict(sync.metadata)
         fresh = AzureBlobStore(container_client=container)
         loaded = await OAuthClientStorage.wrap(fresh, FERNET_KEY).get(
             "client-1", collection="mcp-oauth-proxy-clients"
         )
         self.assertEqual(loaded["client_name"], "rotate-me")
+        self.assertEqual(await fresh.keys(collection="mcp-oauth-proxy-clients"), ["client-1"])
 
     def test_async_store_rejects_a_second_event_loop(self):
         container = LoopBoundContainer()
