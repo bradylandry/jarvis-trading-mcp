@@ -74,9 +74,6 @@ class FakeDownloader:
     async def readall(self):
         return self._data
 
-    def readall_sync(self):
-        return self._data
-
 
 class FakeBlob:
     def __init__(self, blobs, name, writable=True):
@@ -85,11 +82,6 @@ class FakeBlob:
         self._writable = writable
 
     async def download_blob(self):
-        if self._name not in self._blobs:
-            raise ResourceNotFoundError("missing blob")
-        return FakeDownloader(self._blobs[self._name])
-
-    def download_blob_sync(self):
         if self._name not in self._blobs:
             raise ResourceNotFoundError("missing blob")
         return FakeDownloader(self._blobs[self._name])
@@ -171,6 +163,30 @@ class SyncFakeContainer(FakeContainer):
 
     def get_blob_client(self, name):
         return SyncFakeBlob(self.blobs, name, writable=self.writable)
+
+    def list_blobs(self, name_starts_with=""):
+        for name in list(self.blobs):
+            if name.startswith(name_starts_with):
+                yield FakeBlobName(name)
+
+
+class LoopBoundContainer(FakeContainer):
+    """Async fake that fails if used from a second event loop."""
+
+    def __init__(self):
+        super().__init__()
+        self.loop = None
+
+    def _check(self):
+        loop = asyncio.get_running_loop()
+        if self.loop is None:
+            self.loop = loop
+        elif self.loop is not loop:
+            raise RuntimeError("attached to a different loop")
+
+    async def get_container_properties(self):
+        self._check()
+        return await super().get_container_properties()
 
 
 class FakeVerifier:
@@ -427,9 +443,8 @@ class SanitizationTests(unittest.IsolatedAsyncioTestCase):
             await store.put(key, {"k": key}, collection="mcp-jti-mappings")
             got = await store.get(key, collection="mcp-jti-mappings")
             self.assertEqual(got, {"k": key})
-        strategy = AzureBlobSanitizationStrategy()
-        self.assertTrue(strategy.sanitize("H_abc").startswith("H_"))
-        self.assertNotEqual(strategy.sanitize("H_abc"), "H_abc")
+        self.assertTrue(AzureBlobSanitizationStrategy.sanitize("H_abc").startswith("H_"))
+        self.assertNotEqual(AzureBlobSanitizationStrategy.sanitize("H_abc"), "H_abc")
 
 
 class OAuthStorageStartupTests(unittest.TestCase):
@@ -591,7 +606,6 @@ class SimulatedRestartTests(unittest.IsolatedAsyncioTestCase):
     async def test_cleanup_removes_expired_codes_not_clients(self):
         container = FakeContainer()
         store = AzureBlobStore(container_client=container)
-        wrapped = OAuthClientStorage.wrap(store, FERNET_KEY)
         await store.put("client-keep", {"client_id": "client-keep"}, collection="mcp-oauth-proxy-clients")
         await store.put(
             "code-expired",
@@ -605,12 +619,52 @@ class SimulatedRestartTests(unittest.IsolatedAsyncioTestCase):
             collection="mcp-oauth-transactions",
             ttl=3600,
         )
+        await store.put(
+            "jti-expired",
+            {"jti": "jti-expired"},
+            collection="mcp-jti-mappings",
+            ttl=0.01,
+        )
         await asyncio.sleep(0.05)
-        removed = await OAuthClientStorage.cleanup_expired(wrapped)
-        self.assertGreaterEqual(removed, 1)
-        self.assertIsNotNone(await store.get("client-keep", collection="mcp-oauth-proxy-clients"))
-        self.assertIsNone(await store.get("code-expired", collection="mcp-authorization-codes"))
-        self.assertIsNotNone(await store.get("txn-live", collection="mcp-oauth-transactions"))
+        sync = SyncFakeContainer()
+        sync.blobs = dict(container.blobs)
+        removed = OAuthClientStorage.cleanup_expired(container_client=sync)
+        self.assertGreaterEqual(removed, 2)
+        self.assertTrue(any("mcp-oauth-proxy-clients" in name for name in sync.blobs))
+        self.assertFalse(any("code-expired" in name or name.endswith("code-expired.json") for name in sync.blobs))
+        self.assertTrue(any("txn-live" in name for name in sync.blobs))
+
+    async def test_reencrypt_rewrites_entries_under_the_new_key(self):
+        container = FakeContainer()
+        store = AzureBlobStore(container_client=container)
+        wrapped_old = OAuthClientStorage.wrap(store, FERNET_KEY_OLD)
+        await wrapped_old.put("client-1", {"client_name": "rotate-me"}, collection="mcp-oauth-proxy-clients")
+        sync = SyncFakeContainer()
+        sync.blobs = dict(container.blobs)
+        rewritten = OAuthClientStorage.reencrypt(
+            FERNET_KEY, FERNET_KEY_OLD, container_client=sync
+        )
+        self.assertGreaterEqual(rewritten, 1)
+        container.blobs = dict(sync.blobs)
+        fresh = AzureBlobStore(container_client=container)
+        loaded = await OAuthClientStorage.wrap(fresh, FERNET_KEY).get(
+            "client-1", collection="mcp-oauth-proxy-clients"
+        )
+        self.assertEqual(loaded["client_name"], "rotate-me")
+
+    def test_async_store_rejects_a_second_event_loop(self):
+        container = LoopBoundContainer()
+        store = AzureBlobStore(container_client=container)
+
+        async def touch():
+            await store.get("missing", collection="mcp-jti-mappings")
+
+        asyncio.run(touch())
+        with self.assertRaises(RuntimeError) as cm:
+            asyncio.run(touch())
+        self.assertIn("different loop", str(cm.exception))
+        # Startup cleanup uses the sync client and does not bind the async store.
+        OAuthClientStorage.cleanup_expired(container_client=SyncFakeContainer())
 
 
 if __name__ == "__main__":

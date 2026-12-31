@@ -22,9 +22,7 @@ SQLite must never be placed on a Files share. Blob needs no volume mount.
 
 JWT signing still derives from `AUTH_CLIENT_SECRET`. Leave that secret
 unchanged. Durable storage uses a separate Fernet key. Rotate that key with
-`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` (see below). A decrypt miss is treated
-as a missing entry, so the client re-registers and the user signs in again
-instead of the process crashing.
+`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` and the re-encrypt step below.
 
 The helper lives in `friend_mcp/oauth_storage.py` so vault-mcp can reuse it.
 
@@ -41,11 +39,19 @@ The helper lives in `friend_mcp/oauth_storage.py` so vault-mcp can reuse it.
 `OAUTH_STORAGE_CONTAINER` defaults to `oauth-state`. The container must already
 exist; the server does not create it.
 
-Startup probe, when durable storage is required:
+Startup, when durable storage is required, uses the sync Blob SDK so the async
+client is created later on the server event loop:
 
 1. Confirm the container exists.
 2. Write, read back, and delete a probe blob (fails a read-only role).
 3. Decrypt a persistent canary blob, creating it if absent (fails a wrong key).
+4. Delete expired blobs in every collection except client registrations.
+5. If `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is set, re-encrypt every entry
+   under the current key.
+
+Do not put a lifecycle rule on the whole container. That would delete live
+client registrations. Expiry is stored on each blob and enforced on read and
+at startup.
 
 After the first deploy of this change, **existing users must sign in once
 more**. Their current tokens live on the old container disk, which this store
@@ -55,26 +61,31 @@ Refresh-token exchange is serialized per refresh token inside one process.
 `deploy.sh` keeps `--max-replicas 1`. A rolling deploy that briefly runs two
 revisions can still overlap across processes; keep that window short.
 
-Expired OAuth transactions and authorization codes are deleted on startup.
-Client registrations are left in place.
-
 ## `deploy.sh` env updates
 
+The registry name is stable (`acrjarvismcp` unless `ACR_NAME` is set). Each
+build tags the image with the git SHA, so a rerun rolls out a new image
+string. `deploy.sh` also sets registry credentials and a unique
+`--revision-suffix`, so a secret-only change still creates a revision.
+
 `az containerapp update` does not take `--secrets`. The script writes secrets
-with `az containerapp secret set`, then updates with `--set-env-vars` and
-`--image`. `--set-env-vars` merges into the existing environment.
-`--replace-env-vars` would drop `KEY_VAULT_URL`, `JARVIS_*`, and the durable
-OAuth storage settings. An existing app is updated with `--image` so a rerun
-rolls out the new build without wiping env vars.
+with `az containerapp secret set`, then one update sets image, env, and the
+revision suffix. An existing app that is about to receive auth is not given
+an earlier image-only revision.
+
+`--set-env-vars` merges. `--replace-env-vars` would drop `KEY_VAULT_URL`,
+`JARVIS_*`, and the durable OAuth storage settings.
+
+When `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is unset, `deploy.sh` removes
+that env var and the `oauth-enc-prev` secret.
+
+Secret names are `auth-client-secret`, `oauth-enc-key`, and `oauth-enc-prev`
+(Container Apps secret names are limited to 20 characters).
 
 ## One-time Azure setup
 
 Do these steps once, before the deploy that turns durable storage on. Replace
 the placeholders. Do not put the Fernet key in git.
-
-The commands below match the names already used in `deploy.sh`
-(`rg-jarvis-mcp`, `southcentralus`, `jarvis-trading-mcp`). Pick a globally
-unique storage account name (3-24 lowercase letters or digits).
 
 ```bash
 SUBSCRIPTION="Azure subscription 1 - gmail"
@@ -86,8 +97,6 @@ CONTAINER_NAME="oauth-state"
 
 az account set --subscription "$SUBSCRIPTION"
 
-# Storage account with Blob service. Disable shared-key access; the app
-# authenticates with managed identity.
 az storage account create \
   --name "$STORAGE_ACCOUNT" \
   --resource-group "$RG" \
@@ -98,55 +107,58 @@ az storage account create \
   --allow-blob-public-access false \
   --allow-shared-key-access false
 
-# Private container for OAuth proxy state. The server does not create it.
 az storage container create \
   --name "$CONTAINER_NAME" \
   --account-name "$STORAGE_ACCOUNT" \
   --auth-mode login \
   --public-access off
 
-# Container App system-assigned identity
 PID=$(az containerapp show -n "$APP" -g "$RG" --query identity.principalId -o tsv)
 STORAGE_ID=$(az storage account show -n "$STORAGE_ACCOUNT" -g "$RG" --query id -o tsv)
 
-# Data-plane role, scoped to the container by default.
 az role assignment create \
   --assignee-object-id "$PID" \
   --assignee-principal-type ServicePrincipal \
   --role "Storage Blob Data Contributor" \
   --scope "${STORAGE_ID}/blobServices/default/containers/${CONTAINER_NAME}"
-
-# Fernet key for encryption at rest. Store it as a Container App secret.
-# Generate with:
-#   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-# Then:
-#   az containerapp secret set -n "$APP" -g "$RG" \
-#     --secrets oauth-storage-encryption-key="<fernet-key>"
 ```
 
 RBAC assignments can take several minutes to apply.
-
-Then set the Container App env (or re-run `deploy.sh` with the vars below):
-
-- `OAUTH_STORAGE_ACCOUNT` = the storage account name
-- `OAUTH_STORAGE_CONTAINER` = `oauth-state` (or the container you created)
-- `OAUTH_STORAGE_ENCRYPTION_KEY` = secretref `oauth-storage-encryption-key`
-- `OAUTH_REQUIRE_DURABLE_STORAGE` = `1`
-
-`deploy.sh` does **not** create the storage account, container, or role
-assignment.
 
 ## Key rotation
 
 1. Generate a new Fernet key.
 2. Set `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to the current key and
-   `OAUTH_STORAGE_ENCRYPTION_KEY` to the new key (both as Container App secrets).
-3. Redeploy. New writes use the new key; reads succeed with either key.
-4. After every replica is on the new key, remove
-   `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`.
+   `OAUTH_STORAGE_ENCRYPTION_KEY` to the new key.
+3. Redeploy with both values set. Startup re-encrypts every blob under the
+   new key. Reads still succeed with either key until that pass finishes.
+4. After the new revision is healthy, rerun `deploy.sh` without
+   `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. The script removes the previous
+   env var and secret.
 
-If a blob cannot be decrypted with the configured keys, that entry is treated
-as missing. The MCP client re-registers and the user signs in again.
+Removing `_PREVIOUS` before the re-encrypt pass finishes makes unread
+registrations and idle tokens undecryptable. Those clients must sign in again.
+
+## Canary recovery and rollback
+
+The canary is `_meta/encryption-canary.json`. Production refuses to start if
+it cannot be decrypted with the configured keys.
+
+**Lost current key, old key still known.** Set the old key as
+`OAUTH_STORAGE_ENCRYPTION_KEY` and do not invent a new one. If the canary was
+already rewritten under the lost key, delete `_meta/encryption-canary.json`
+only after restoring a key that can decrypt the data blobs, or accept that
+users must sign in again.
+
+**New key deployed without `_PREVIOUS`.** Startup fails on the canary. Either
+put the old key back in `_PREVIOUS` and redeploy, or delete the canary and
+accept a forced sign-in. Deleting the canary does not re-encrypt old blobs.
+
+**Rollback after rotation.** Redeploy the previous image with the old key as
+`OAUTH_STORAGE_ENCRYPTION_KEY` and the newer key as `_PREVIOUS`, so the
+canary and re-encrypted blobs still decrypt. Then re-encrypt back onto the
+old key before removing `_PREVIOUS`. Rolling back to the old key alone fails
+the canary check.
 
 ## Local development
 

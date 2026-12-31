@@ -34,6 +34,11 @@ for i, arg in enumerate(args):
     if arg == "--secrets":
         # remaining secret assignments on this command are redacted below
         pass
+if "--password" in args:
+    pidx = args.index("--password")
+    if pidx + 1 < len(args):
+        args = list(args)
+        args[pidx + 1] = "<redacted>"
 # Redact any name=value that looks like a secret assignment after --secrets
 if "--secrets" in args:
     idx = args.index("--secrets")
@@ -63,6 +68,12 @@ if "properties.configuration.ingress.fqdn" in joined:
     sys.exit(0)
 if "identity.principalId" in joined:
     print("00000000-0000-0000-0000-000000000099")
+    sys.exit(0)
+if args[:3] == ["acr", "credential", "show"] and "username" in joined:
+    print("acrjarvismcp")
+    sys.exit(0)
+if args[:3] == ["acr", "credential", "show"]:
+    print("fake-acr-password")
     sys.exit(0)
 sys.exit(0)
 '''
@@ -155,28 +166,45 @@ class DeployGuardTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, out)
         self.assertNotIn(SECRET, out)
         self.assertNotIn(FERNET, out)
+        self.assertNotIn("fake-acr-password", out)
         secret_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp secret set"))
         update_idxs = [i for i, c in enumerate(calls) if c.startswith("containerapp update")]
-        self.assertTrue(update_idxs)
-        auth_update = calls[update_idxs[-1]]
-        self.assertGreater(update_idxs[-1], secret_idx)
+        self.assertEqual(len(update_idxs), 1)
+        auth_update = calls[update_idxs[0]]
+        self.assertGreater(update_idxs[0], secret_idx)
         self.assertIn("--set-env-vars", auth_update)
         self.assertIn("--image", auth_update)
+        self.assertIn("--revision-suffix", auth_update)
+        self.assertIn("--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS", auth_update)
         self.assertNotIn("--replace-env-vars", auth_update)
         self.assertNotIn("--secrets", auth_update)
-        self.assertIn("oauth-storage-encryption-key=<redacted>", calls[secret_idx])
+        self.assertIn("oauth-enc-key=<redacted>", calls[secret_idx])
         self.assertIn("auth-client-secret=<redacted>", calls[secret_idx])
+        self.assertTrue(any(c.startswith("containerapp secret remove") for c in calls))
+        self.assertTrue(any("acrjarvismcp.azurecr.io/" in c and ":latest" not in c for c in calls))
 
     def test_rerun_existing_app_updates_image_and_preserves_merge_semantics(self):
         r, calls = self.run_deploy(AUTH_STORAGE, app_exists=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(any(c.startswith("containerapp create") for c in calls))
-        image_updates = [
-            c for c in calls if c.startswith("containerapp update") and "--image" in c
-        ]
-        self.assertGreaterEqual(len(image_updates), 2)
+        updates = [c for c in calls if c.startswith("containerapp update")]
+        self.assertEqual(len(updates), 1)
+        self.assertIn("--image", updates[0])
+        self.assertIn("--set-env-vars", updates[0])
+        self.assertIn("--revision-suffix", updates[0])
         self.assertTrue(all("--replace-env-vars" not in c for c in calls))
+        self.assertTrue(any(c.startswith("containerapp registry set") for c in calls))
         self.assertTrue(any(c.startswith("containerapp secret set") for c in calls))
+
+    def test_previous_key_is_kept_when_set(self):
+        r, calls = self.run_deploy(
+            {**AUTH_STORAGE, "OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS": "old-fernet-key"}
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
+        update = next(c for c in calls if c.startswith("containerapp update"))
+        self.assertIn("OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS=secretref:oauth-enc-prev", update)
+        self.assertNotIn("--remove-env-vars", update)
 
 
 if __name__ == "__main__":

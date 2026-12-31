@@ -36,7 +36,6 @@ Research and informational only. Not financial advice.
 """
 from __future__ import annotations
 
-import asyncio
 import os
 import threading
 import time
@@ -264,17 +263,6 @@ def main() -> None:
             "refusing to start remote HTTP transport without authentication; "
             "set AUTH_CLIENT_ID, bind HOST=127.0.0.1, or set ALLOW_UNAUTHENTICATED=1 to override"
         )
-    if _auth is not None and OAuthClientStorage.require_durable():
-        try:
-            asyncio.run(OAuthClientStorage.cleanup_expired(_auth._client_storage))
-        except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            raise SystemExit(
-                "refusing to start: durable OAuth storage cleanup failed "
-                f"({type(exc).__name__}"
-                + (f", status {status}" if status is not None else "")
-                + ")"
-            ) from exc
     mcp.run(transport="http", host=host, port=port)  # mcp-audit: ignore MCP001  (FastMCP server start, not a subprocess/shell call)
 
 

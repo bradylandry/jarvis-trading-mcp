@@ -34,6 +34,7 @@ import re
 import sys
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Any, SupportsFloat
 
@@ -51,11 +52,11 @@ _TRUE = frozenset({"1", "true", "yes"})
 _FALSE = frozenset({"0", "false", "no"})
 _BLOB_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _BLOB_MAX_LEN = 200
-_META_PREFIX = "_meta/"
 _PROBE_BLOB = "_meta/startup-probe"
 _CANARY_BLOB = "_meta/encryption-canary.json"
 _CANARY_PAYLOAD = {"canary": "jarvis-oauth-storage", "v": 1}
-_EXPIRED_COLLECTIONS = ("mcp-oauth-transactions", "mcp-authorization-codes")
+_CLIENT_COLLECTION = "mcp-oauth-proxy-clients"
+_REFRESH_LOCK_LIMIT = 256
 
 
 class AzureBlobSanitizationStrategy:
@@ -67,16 +68,19 @@ class AzureBlobSanitizationStrategy:
     can begin with those prefixes.
     """
 
-    def sanitize(self, value: str) -> str:
-        if self._is_safe(value):
+    @staticmethod
+    def sanitize(value: str) -> str:
+        if AzureBlobSanitizationStrategy.is_safe(value):
             return value
         return "H_" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
-    def validate(self, value: str) -> None:
+    @staticmethod
+    def validate(value: str) -> None:
         if not value:
             raise ValueError("Blob store keys cannot be empty")
 
-    def _is_safe(self, value: str) -> bool:
+    @staticmethod
+    def is_safe(value: str) -> bool:
         if not value or len(value) > _BLOB_MAX_LEN:
             return False
         if value.startswith(("H_", "S_")):
@@ -102,7 +106,6 @@ class AzureBlobStore:
         container_client: Any = None,
         default_collection: str | None = None,
     ) -> None:
-        self._sanitizer = AzureBlobSanitizationStrategy()
         self._account_name = account_name
         self._container_name = container_name
         self._credential = credential
@@ -112,6 +115,7 @@ class AzureBlobStore:
         self._default_collection = default_collection or "default_collection"
         self._setup_lock = asyncio.Lock()
         self._setup_complete = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._owns_client = container_client is None
         if self._owns_client:
             if not account_name or not container_name:
@@ -123,16 +127,25 @@ class AzureBlobStore:
         return collection or self._default_collection
 
     def _blob_name(self, *, collection: str, key: str) -> str:
-        self._sanitizer.validate(collection)
-        self._sanitizer.validate(key)
-        return f"{self._sanitizer.sanitize(collection)}/{self._sanitizer.sanitize(key)}.json"
+        AzureBlobSanitizationStrategy.validate(collection)
+        AzureBlobSanitizationStrategy.validate(key)
+        return (
+            f"{AzureBlobSanitizationStrategy.sanitize(collection)}/"
+            f"{AzureBlobSanitizationStrategy.sanitize(key)}.json"
+        )
 
     async def setup(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not loop:
+            raise RuntimeError("Blob store is attached to a different loop")
         if self._setup_complete:
             return
         async with self._setup_lock:
+            if self._loop is not None and self._loop is not loop:
+                raise RuntimeError("Blob store is attached to a different loop")
             if self._setup_complete:
                 return
+            self._loop = loop
             if self._container_client is None:
                 from azure.storage.blob.aio import BlobServiceClient
 
@@ -260,7 +273,7 @@ class AzureBlobStore:
     async def keys(self, collection: str | None = None, *, limit: int | None = None) -> list[str]:
         await self.setup()
         collection = self._collection(collection)
-        prefix = f"{self._sanitizer.sanitize(collection)}/"
+        prefix = f"{AzureBlobSanitizationStrategy.sanitize(collection)}/"
         found: list[str] = []
         async for blob in self._container_client.list_blobs(name_starts_with=prefix):
             name = blob.name if hasattr(blob, "name") else str(blob)
@@ -294,15 +307,20 @@ class RefreshSerializedAzureProvider(AzureProvider):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._refresh_exchange_locks: dict[str, asyncio.Lock] = {}
+        self._refresh_exchange_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._refresh_exchange_guard = asyncio.Lock()
 
     async def _lock_for_refresh(self, token: str) -> asyncio.Lock:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         async with self._refresh_exchange_guard:
-            lock = self._refresh_exchange_locks.get(token)
+            lock = self._refresh_exchange_locks.get(token_hash)
             if lock is None:
                 lock = asyncio.Lock()
-                self._refresh_exchange_locks[token] = lock
+                self._refresh_exchange_locks[token_hash] = lock
+                while len(self._refresh_exchange_locks) > _REFRESH_LOCK_LIMIT:
+                    self._refresh_exchange_locks.popitem(last=False)
+            else:
+                self._refresh_exchange_locks.move_to_end(token_hash)
             return lock
 
     async def exchange_refresh_token(
@@ -487,9 +505,13 @@ class OAuthClientStorage:
             try:
                 existing = canary_blob.download_blob().readall()
             except ResourceNotFoundError:
-                canary_blob.upload_blob(
-                    OAuthClientStorage._encrypt_canary(fernet), overwrite=True
-                )
+                try:
+                    canary_blob.upload_blob(
+                        OAuthClientStorage._encrypt_canary(fernet), overwrite=False
+                    )
+                except Exception:
+                    existing = canary_blob.download_blob().readall()
+                    OAuthClientStorage._decrypt_canary(fernet, existing)
             else:
                 OAuthClientStorage._decrypt_canary(fernet, existing)
                 canary_blob.upload_blob(
@@ -509,30 +531,135 @@ class OAuthClientStorage:
                 service.close()
 
     @staticmethod
-    async def cleanup_expired(store: AsyncKeyValue) -> int:
-        """Delete expired OAuth transactions and authorization codes.
+    def _sync_container(account_name: str, container_name: str, container_client: Any = None):
+        """Return a sync container client and the resources to close."""
+        if container_client is not None:
+            return container_client, None, None
+        from azure.identity import DefaultAzureCredential
+        from azure.storage.blob import BlobServiceClient
 
-        Client registrations are left in place. Encrypted wrappers hide expiry
-        inside the ciphertext, so this walks the underlying Blob store.
+        credential = DefaultAzureCredential()
+        service = BlobServiceClient(
+            account_url=f"https://{account_name}.blob.core.windows.net",
+            credential=credential,
+            retry_total=1,
+        )
+        return service.get_container_client(container_name), credential, service
+
+    @staticmethod
+    def _close_sync(credential: Any, service: Any) -> None:
+        if credential is not None:
+            credential.close()
+        if service is not None:
+            service.close()
+
+    @staticmethod
+    def _decode_store_blob(payload: bytes) -> dict[str, Any] | None:
+        data = json.loads(payload.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        return data
+
+    @staticmethod
+    def cleanup_expired(
+        account_name: str | None = None,
+        container_name: str | None = None,
+        *,
+        container_client: Any = None,
+    ) -> int:
+        """Delete expired blobs with the sync SDK. Client registrations stay.
+
+        Uses the sync client so startup never binds the async Blob session to a
+        temporary event loop. Expiry lives on the store document, outside the
+        ciphertext, so cleanup does not need the Fernet key.
         """
-        inner = store.key_value if isinstance(store, FernetEncryptionWrapper) else store
-        if not isinstance(inner, AzureBlobStore):
-            return 0
+        account = account_name or OAuthClientStorage.env_value(OAuthClientStorage.ACCOUNT_ENV)
+        container = container_name or (
+            OAuthClientStorage.env_value(OAuthClientStorage.CONTAINER_ENV)
+            or OAuthClientStorage.DEFAULT_CONTAINER
+        )
+        client, credential, service = OAuthClientStorage._sync_container(
+            account, container, container_client
+        )
         removed = 0
-        sanitizer = AzureBlobSanitizationStrategy()
-        for collection in _EXPIRED_COLLECTIONS:
-            prefix = f"{sanitizer.sanitize(collection)}/"
-            await inner.setup()
-            async for blob in inner._container_client.list_blobs(name_starts_with=prefix):
+        keep_prefix = f"{AzureBlobSanitizationStrategy.sanitize(_CLIENT_COLLECTION)}/"
+        try:
+            for blob in client.list_blobs():
                 name = blob.name if hasattr(blob, "name") else str(blob)
-                payload = await inner._read_blob(name)
-                if payload is None:
+                if name.startswith("_meta/") or name.startswith(keep_prefix):
                     continue
-                value, _ttl = inner._decode(payload)
-                if value is None:
-                    await inner.delete_blob_name(name)
+                payload = client.get_blob_client(name).download_blob().readall()
+                data = OAuthClientStorage._decode_store_blob(payload)
+                expires_at = None if data is None else data.get("expires_at")
+                if expires_at is not None and float(expires_at) <= time.time():
+                    client.get_blob_client(name).delete_blob()
                     removed += 1
+        finally:
+            OAuthClientStorage._close_sync(credential, service)
         return removed
+
+    @staticmethod
+    def reencrypt(
+        encryption_key: str,
+        previous_key: str,
+        account_name: str | None = None,
+        container_name: str | None = None,
+        *,
+        container_client: Any = None,
+    ) -> int:
+        """Rewrite every encrypted entry under the current key only.
+
+        Run while PREVIOUS is still configured. Removing PREVIOUS before this
+        finishes makes unread entries undecryptable and forces sign-in again.
+        """
+        if not previous_key:
+            return 0
+        account = account_name or OAuthClientStorage.env_value(OAuthClientStorage.ACCOUNT_ENV)
+        container = container_name or (
+            OAuthClientStorage.env_value(OAuthClientStorage.CONTAINER_ENV)
+            or OAuthClientStorage.DEFAULT_CONTAINER
+        )
+        reader = OAuthClientStorage.fernet_bundle(encryption_key, previous_key)
+        writer = OAuthClientStorage.fernet_bundle(encryption_key)
+        client, credential, service = OAuthClientStorage._sync_container(
+            account, container, container_client
+        )
+        rewritten = 0
+        try:
+            for blob in client.list_blobs():
+                name = blob.name if hasattr(blob, "name") else str(blob)
+                if name.startswith("_meta/startup-probe"):
+                    continue
+                blob_client = client.get_blob_client(name)
+                payload = blob_client.download_blob().readall()
+                if name == _CANARY_BLOB:
+                    OAuthClientStorage._decrypt_canary(reader, payload)
+                    blob_client.upload_blob(
+                        OAuthClientStorage._encrypt_canary(writer), overwrite=True
+                    )
+                    rewritten += 1
+                    continue
+                data = OAuthClientStorage._decode_store_blob(payload)
+                if data is None:
+                    continue
+                value = data.get("value")
+                if not isinstance(value, dict) or "__encrypted_data__" not in value:
+                    continue
+                token = base64.b64decode(value["__encrypted_data__"], validate=True)
+                plain = reader.decrypt(token)
+                new_token = writer.encrypt(plain)
+                data["value"] = {
+                    "__encrypted_data__": base64.b64encode(new_token).decode("ascii"),
+                    "__encryption_version__": value.get("__encryption_version__", 1),
+                }
+                blob_client.upload_blob(
+                    json.dumps(data, separators=(",", ":")).encode("utf-8"),
+                    overwrite=True,
+                )
+                rewritten += 1
+        finally:
+            OAuthClientStorage._close_sync(credential, service)
+        return rewritten
 
     @staticmethod
     def build(*, probe: bool | None = None) -> AsyncKeyValue | None:
@@ -606,4 +733,14 @@ class OAuthClientStorage:
         )
         if should_probe:
             OAuthClientStorage.probe(account, container, encryption_key, previous_key)
+            try:
+                OAuthClientStorage.cleanup_expired(account, container)
+                if previous_key:
+                    OAuthClientStorage.reencrypt(
+                        encryption_key, previous_key, account, container
+                    )
+            except SystemExit:
+                raise
+            except Exception as exc:
+                OAuthClientStorage._fail_probe(exc)
         return storage
