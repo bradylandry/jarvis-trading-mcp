@@ -20,7 +20,9 @@ Env vars:
   AUTH_CLIENT_ID, AUTH_CLIENT_SECRET, AUTH_TENANT_ID, PUBLIC_BASE_URL
   # durable OAuth state (deployed). AUTH_CLIENT_SECRET still signs FastMCP JWTs and must stay unchanged.
   OAUTH_STORAGE_ACCOUNT, OAUTH_STORAGE_CONTAINER, OAUTH_STORAGE_ENCRYPTION_KEY
+  OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS  -> optional previous Fernet key during rotation
   OAUTH_REQUIRE_DURABLE_STORAGE          -> refuse to start without durable Blob storage
+  CONTAINER_APP_NAME                     -> set by Azure; also requires durable storage
   # backend token (one source required):
   JARVIS_TRADING_TOKEN                        -> local dev (from Keychain via run-local.sh)
   KEY_VAULT_URL + JARVIS_TOKEN_SECRET_NAME    -> Azure (pull via Managed Identity)
@@ -34,6 +36,7 @@ Research and informational only. Not financial advice.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -42,9 +45,8 @@ from urllib.parse import urljoin
 
 import httpx
 from fastmcp import FastMCP
-from fastmcp.server.auth.providers.azure import AzureProvider
 
-from friend_mcp.oauth_storage import OAuthClientStorage
+from friend_mcp.oauth_storage import OAuthClientStorage, RefreshSerializedAzureProvider
 
 API_BASE = os.environ.get("JARVIS_TRADING_API", "https://trading.landrycmd.com").rstrip("/")
 TIMEOUT_S = 90
@@ -61,7 +63,7 @@ if os.environ.get("AUTH_CLIENT_ID"):
             "refusing to start: AUTH_CLIENT_ID is set but AUTH_CLIENT_SECRET is empty; "
             "set the client secret or unset AUTH_CLIENT_ID"
         )
-    _auth = AzureProvider(
+    _auth = RefreshSerializedAzureProvider(
         client_id=os.environ["AUTH_CLIENT_ID"],
         client_secret=os.environ.get("AUTH_CLIENT_SECRET"),
         tenant_id=os.environ["AUTH_TENANT_ID"],
@@ -262,6 +264,17 @@ def main() -> None:
             "refusing to start remote HTTP transport without authentication; "
             "set AUTH_CLIENT_ID, bind HOST=127.0.0.1, or set ALLOW_UNAUTHENTICATED=1 to override"
         )
+    if _auth is not None and OAuthClientStorage.require_durable():
+        try:
+            asyncio.run(OAuthClientStorage.cleanup_expired(_auth._client_storage))
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            raise SystemExit(
+                "refusing to start: durable OAuth storage cleanup failed "
+                f"({type(exc).__name__}"
+                + (f", status {status}" if status is not None else "")
+                + ")"
+            ) from exc
     mcp.run(transport="http", host=host, port=port)  # mcp-audit: ignore MCP001  (FastMCP server start, not a subprocess/shell call)
 
 

@@ -7,6 +7,8 @@
 #   - Backend X-API-Token stored as a Key Vault secret (see KV_SECRET below).
 #   - App registration created in the LANDRYCMD tenant AFTER the first deploy gives you
 #     the URL: redirect URI = https://<fqdn>/auth/callback. Then re-run with AUTH_* set.
+#   - Durable OAuth Blob storage (docs/oauth-durable-storage.md). This script does not
+#     create the storage account, container, or role assignment.
 set -euo pipefail
 
 # ---- fill these ----
@@ -23,12 +25,13 @@ AUTH_CLIENT_ID="${AUTH_CLIENT_ID:-}"
 AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET:-}"
 AUTH_TENANT_ID="${AUTH_TENANT_ID:-}"               # landrycmd / personal Default Directory tenant id
 # Durable OAuth state (required whenever AUTH_CLIENT_ID is set). See docs/oauth-durable-storage.md
-# for the one-time storage account, container, and Storage Blob Data Contributor steps.
-# This script does not create those Azure resources.
 OAUTH_STORAGE_ACCOUNT="${OAUTH_STORAGE_ACCOUNT:-}"
 OAUTH_STORAGE_CONTAINER="${OAUTH_STORAGE_CONTAINER:-oauth-state}"
 OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY:-}"
+OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS:-}"
 # --------------------
+
+IMAGE="$ACR.azurecr.io/$APP:latest"
 
 # Fail CLOSED on half-set sign-in, before touching Azure. With an empty client secret the server's
 # OAuth signing key would be derived from an empty string.
@@ -54,22 +57,28 @@ fi
 az account set --subscription "$SUBSCRIPTION"
 az group create -n "$RG" -l "$LOCATION" -o none
 az acr create -n "$ACR" -g "$RG" --sku Basic --admin-enabled true -o none
-az acr build -r "$ACR" -t "$APP:latest" . 
+az acr build -r "$ACR" -t "$APP:latest" .
 
 az containerapp env create -n "$ENVN" -g "$RG" -l "$LOCATION" -o none 2>/dev/null || true
 
 # First create/update WITHOUT auth to obtain the FQDN, then re-run with AUTH_* set.
-az containerapp create -n "$APP" -g "$RG" --environment "$ENVN" \
-  --image "$ACR.azurecr.io/$APP:latest" \
-  --registry-server "$ACR.azurecr.io" \
-  --ingress external --target-port 8080 \
-  --min-replicas 1 --max-replicas 1 \
-  --system-assigned \
-  --env-vars \
-    JARVIS_TRADING_API=https://trading.landrycmd.com \
-    KEY_VAULT_URL="$KV_URL" \
-    JARVIS_TOKEN_SECRET_NAME="$KV_SECRET" \
-  -o none 2>/dev/null || echo "app exists; updating below"
+# An existing app is updated with --image so the new build rolls out. update without
+# --replace-env-vars keeps the current environment.
+if az containerapp show -n "$APP" -g "$RG" -o none 2>/dev/null; then
+  az containerapp update -n "$APP" -g "$RG" --image "$IMAGE" -o none
+else
+  az containerapp create -n "$APP" -g "$RG" --environment "$ENVN" \
+    --image "$IMAGE" \
+    --registry-server "$ACR.azurecr.io" \
+    --ingress external --target-port 8080 \
+    --min-replicas 1 --max-replicas 1 \
+    --system-assigned \
+    --env-vars \
+      JARVIS_TRADING_API=https://trading.landrycmd.com \
+      KEY_VAULT_URL="$KV_URL" \
+      JARVIS_TOKEN_SECRET_NAME="$KV_SECRET" \
+    -o none
+fi
 
 FQDN=$(az containerapp show -n "$APP" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)
 echo "App URL: https://$FQDN   (redirect URI: https://$FQDN/auth/callback)"
@@ -80,23 +89,35 @@ az keyvault set-policy --name "${KV_URL#https://}" --object-id "$PID" --secret-p
   || echo "NOTE: grant the MI '$PID' get access on secret '$KV_SECRET' (RBAC or access policy)."
 
 # Once the app is registered in the landrycmd tenant, re-run this block with AUTH_* set.
-# --set-env-vars merges into the existing environment. Do not use --replace-env-vars here:
-# that flag replaces the whole env list and would drop KEY_VAULT_URL, JARVIS_*, and the
-# durable OAuth storage settings on a rerun.
+# `az containerapp update` does not take --secrets. Write secrets first, then merge env
+# with --set-env-vars. Do not use --replace-env-vars: that flag replaces the whole env
+# list and would drop KEY_VAULT_URL, JARVIS_*, and the durable OAuth storage settings.
 if [ -n "$AUTH_CLIENT_ID" ]; then
+  SECRET_ARGS=(
+    auth-client-secret="$AUTH_CLIENT_SECRET"
+    oauth-storage-encryption-key="$OAUTH_STORAGE_ENCRYPTION_KEY"
+  )
+  if [ -n "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
+    SECRET_ARGS+=(oauth-storage-encryption-key-previous="$OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS")
+  fi
+  az containerapp secret set -n "$APP" -g "$RG" --secrets "${SECRET_ARGS[@]}" -o none
+
+  ENV_ARGS=(
+    AUTH_CLIENT_ID="$AUTH_CLIENT_ID"
+    AUTH_TENANT_ID="$AUTH_TENANT_ID"
+    PUBLIC_BASE_URL="https://$FQDN"
+    AUTH_CLIENT_SECRET=secretref:auth-client-secret
+    OAUTH_STORAGE_ACCOUNT="$OAUTH_STORAGE_ACCOUNT"
+    OAUTH_STORAGE_CONTAINER="$OAUTH_STORAGE_CONTAINER"
+    OAUTH_REQUIRE_DURABLE_STORAGE=1
+    OAUTH_STORAGE_ENCRYPTION_KEY=secretref:oauth-storage-encryption-key
+  )
+  if [ -n "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
+    ENV_ARGS+=(OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS=secretref:oauth-storage-encryption-key-previous)
+  fi
   az containerapp update -n "$APP" -g "$RG" \
-    --secrets \
-      auth-client-secret="$AUTH_CLIENT_SECRET" \
-      oauth-storage-encryption-key="$OAUTH_STORAGE_ENCRYPTION_KEY" \
-    --set-env-vars \
-      AUTH_CLIENT_ID="$AUTH_CLIENT_ID" \
-      AUTH_TENANT_ID="$AUTH_TENANT_ID" \
-      PUBLIC_BASE_URL="https://$FQDN" \
-      AUTH_CLIENT_SECRET=secretref:auth-client-secret \
-      OAUTH_STORAGE_ACCOUNT="$OAUTH_STORAGE_ACCOUNT" \
-      OAUTH_STORAGE_CONTAINER="$OAUTH_STORAGE_CONTAINER" \
-      OAUTH_REQUIRE_DURABLE_STORAGE=1 \
-      OAUTH_STORAGE_ENCRYPTION_KEY=secretref:oauth-storage-encryption-key \
+    --image "$IMAGE" \
+    --set-env-vars "${ENV_ARGS[@]}" \
     -o none
   echo "auth enabled; connect from Claude at https://$FQDN/mcp"
 else

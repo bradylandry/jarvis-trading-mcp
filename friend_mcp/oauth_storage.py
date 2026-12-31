@@ -1,6 +1,6 @@
 """Durable encrypted client_storage for FastMCP OAuth proxy providers.
 
-Self-contained helper: a class with static methods, no dependency on this
+Self-contained helper: classes with static methods, no dependency on this
 server's tools or token plumbing, so vault-mcp can reuse the same module.
 
 FastMCP 3.4.7 keeps upstream tokens, refresh tokens, token mappings, and
@@ -16,42 +16,56 @@ FernetEncryptionWrapper, and authenticates with DefaultAzureCredential
 a poor fit for this store, and SQLite must never sit on a Files share.
 
 JWT signing still derives from AUTH_CLIENT_SECRET. That secret must stay
-unchanged. Durable storage uses a separate Fernet key,
-OAUTH_STORAGE_ENCRYPTION_KEY. Keep both values stable across deploys.
+unchanged. Durable storage uses OAUTH_STORAGE_ENCRYPTION_KEY, plus optional
+OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS during rotation.
 
-Production (OAUTH_REQUIRE_DURABLE_STORAGE) never falls back to the local disk
-store or to memory. Missing or unreachable Blob storage refuses to start.
+Production never falls back to the local disk store or to memory. Missing,
+unwritable, or undecryptable Blob storage refuses to start.
 """
 from __future__ import annotations
 
-import contextlib
+import asyncio
+import base64
 import hashlib
+import json
 import logging
 import os
 import re
 import sys
-from typing import Any
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from typing import Any, SupportsFloat
 
-from cryptography.fernet import Fernet
-from key_value.aio._utils.managed_entry import ManagedEntry
-from key_value.aio._utils.sanitization import SanitizationStrategy
-from key_value.aio.errors import InvalidKeyError
+from cryptography.fernet import Fernet, MultiFernet
+from fastmcp.server.auth.providers.azure import AzureProvider
 from key_value.aio.protocols.key_value import AsyncKeyValue
-from key_value.aio.stores.base import BaseContextManagerStore, BaseStore
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
-from typing_extensions import override
+from mcp.server.auth.provider import RefreshToken, TokenError
 
 logger = logging.getLogger(__name__)
 
 _ACCOUNT_RE = re.compile(r"^[a-z0-9]{3,24}$")
 _CONTAINER_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
 _TRUE = frozenset({"1", "true", "yes"})
+_FALSE = frozenset({"0", "false", "no"})
 _BLOB_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _BLOB_MAX_LEN = 200
+_META_PREFIX = "_meta/"
+_PROBE_BLOB = "_meta/startup-probe"
+_CANARY_BLOB = "_meta/encryption-canary.json"
+_CANARY_PAYLOAD = {"canary": "jarvis-oauth-storage", "v": 1}
+_EXPIRED_COLLECTIONS = ("mcp-oauth-transactions", "mcp-authorization-codes")
 
 
-class AzureBlobSanitizationStrategy(SanitizationStrategy):
-    """Map collection names and keys onto Blob-safe path segments."""
+class AzureBlobSanitizationStrategy:
+    """Map collection names and keys onto Blob-safe path segments.
+
+    Vendored instead of importing key_value.aio._utils.sanitization, which is
+    not a public API. Unlike the library default, keys that start with H_ or
+    S_ are hashed rather than rejected: FastMCP issues token_urlsafe IDs that
+    can begin with those prefixes.
+    """
 
     def sanitize(self, value: str) -> str:
         if self._is_safe(value):
@@ -59,26 +73,23 @@ class AzureBlobSanitizationStrategy(SanitizationStrategy):
         return "H_" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
     def validate(self, value: str) -> None:
-        if value.startswith(("H_", "S_")):
-            raise InvalidKeyError(
-                f"Blob store keys cannot start with reserved prefixes 'H_' or 'S_': {value}"
-            )
-
-    def try_unsanitize(self, value: str) -> str | None:
-        if value.startswith(("H_", "S_")):
-            return None
-        return value
+        if not value:
+            raise ValueError("Blob store keys cannot be empty")
 
     def _is_safe(self, value: str) -> bool:
-        return bool(value) and len(value) <= _BLOB_MAX_LEN and bool(_BLOB_SAFE_RE.fullmatch(value))
+        if not value or len(value) > _BLOB_MAX_LEN:
+            return False
+        if value.startswith(("H_", "S_")):
+            return False
+        return bool(_BLOB_SAFE_RE.fullmatch(value))
 
 
-class AzureBlobStore(BaseContextManagerStore, BaseStore):
+class AzureBlobStore:
     """Async key-value store backed by one blob per collection/key.
 
-    Blob name: ``{collection}/{key}.json``. The body is the serialized
-    ManagedEntry. Auth is DefaultAzureCredential unless a container client is
-    injected (tests).
+    Blob name: ``{collection}/{key}.json``. Auth is DefaultAzureCredential
+    unless a container client is injected (tests). The container must already
+    exist; this store does not create it.
     """
 
     def __init__(
@@ -91,100 +102,221 @@ class AzureBlobStore(BaseContextManagerStore, BaseStore):
         container_client: Any = None,
         default_collection: str | None = None,
     ) -> None:
-        sanitizer = AzureBlobSanitizationStrategy()
+        self._sanitizer = AzureBlobSanitizationStrategy()
         self._account_name = account_name
         self._container_name = container_name
         self._credential = credential
         self._endpoint = endpoint
         self._container_client = container_client
         self._service_client = None
-        client_provided = container_client is not None
-        if not client_provided:
+        self._default_collection = default_collection or "default_collection"
+        self._setup_lock = asyncio.Lock()
+        self._setup_complete = False
+        self._owns_client = container_client is None
+        if self._owns_client:
             if not account_name or not container_name:
                 raise ValueError("account_name and container_name are required")
             if credential is None:
                 raise ValueError("credential is required when container_client is not provided")
-        super().__init__(
-            default_collection=default_collection,
-            collection_sanitization_strategy=sanitizer,
-            key_sanitization_strategy=sanitizer,
-            client_provided_by_user=client_provided,
-            stable_api=True,
-        )
+
+    def _collection(self, collection: str | None) -> str:
+        return collection or self._default_collection
 
     def _blob_name(self, *, collection: str, key: str) -> str:
-        sanitized_collection, sanitized_key = self._sanitize_collection_and_key(
-            collection=collection, key=key
-        )
-        return f"{sanitized_collection}/{sanitized_key}.json"
+        self._sanitizer.validate(collection)
+        self._sanitizer.validate(key)
+        return f"{self._sanitizer.sanitize(collection)}/{self._sanitizer.sanitize(key)}.json"
 
-    @override
-    async def _setup(self) -> None:
-        from azure.core.exceptions import ResourceExistsError
+    async def setup(self) -> None:
+        if self._setup_complete:
+            return
+        async with self._setup_lock:
+            if self._setup_complete:
+                return
+            if self._container_client is None:
+                from azure.storage.blob.aio import BlobServiceClient
 
-        if self._container_client is None:
-            from azure.storage.blob.aio import BlobServiceClient
+                account_url = self._endpoint or f"https://{self._account_name}.blob.core.windows.net"
+                service = BlobServiceClient(
+                    account_url=account_url,
+                    credential=self._credential,
+                    retry_total=2,
+                )
+                self._service_client = service
+                self._container_client = service.get_container_client(self._container_name)
+            await self._container_client.get_container_properties()
+            self._setup_complete = True
 
-            account_url = self._endpoint or f"https://{self._account_name}.blob.core.windows.net"
-            service = BlobServiceClient(
-                account_url=account_url,
-                credential=self._credential,
-                retry_total=2,
-            )
-            self._service_client = service
-            await self._exit_stack.enter_async_context(service)
-            if self._credential is not None and hasattr(self._credential, "close"):
-                self._exit_stack.push_async_callback(self._credential.close)
-            self._container_client = service.get_container_client(self._container_name)
+    def _encode(self, value: Mapping[str, Any], ttl: SupportsFloat | None) -> bytes:
+        expires_at = (time.time() + float(ttl)) if ttl is not None else None
+        return json.dumps(
+            {"value": dict(value), "created_at": time.time(), "expires_at": expires_at},
+            separators=(",", ":"),
+        ).encode("utf-8")
 
-        with contextlib.suppress(ResourceExistsError):
-            await self._container_client.create_container()
+    def _decode(self, payload: bytes | str) -> tuple[dict[str, Any] | None, float | None]:
+        raw = payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload)
+        data = json.loads(raw)
+        expires_at = data.get("expires_at")
+        if expires_at is not None and float(expires_at) <= time.time():
+            return None, None
+        ttl = None if expires_at is None else max(0.0, float(expires_at) - time.time())
+        value = data.get("value")
+        if not isinstance(value, dict):
+            return None, None
+        return value, ttl
 
-        # Fail closed: a missing or unauthorized container must not look like an empty store.
-        await self._container_client.get_container_properties()
-
-    @override
-    async def _get_managed_entry(self, *, key: str, collection: str) -> ManagedEntry | None:
+    async def _read_blob(self, name: str) -> bytes | None:
         from azure.core.exceptions import ResourceNotFoundError
 
-        blob = self._container_client.get_blob_client(self._blob_name(collection=collection, key=key))
+        blob = self._container_client.get_blob_client(name)
         try:
             downloader = await blob.download_blob()
             payload = await downloader.readall()
         except ResourceNotFoundError:
             return None
-        json_value = payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload)
-        managed_entry: ManagedEntry = self._serialization_adapter.load_json(json_str=json_value)
-        if managed_entry.is_expired:
-            with contextlib.suppress(ResourceNotFoundError):
-                await blob.delete_blob()
+        return payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode("utf-8")
+
+    async def get(self, key: str, *, collection: str | None = None) -> dict[str, Any] | None:
+        await self.setup()
+        collection = self._collection(collection)
+        name = self._blob_name(collection=collection, key=key)
+        payload = await self._read_blob(name)
+        if payload is None:
             return None
-        return managed_entry
+        value, _ttl = self._decode(payload)
+        if value is None:
+            await self.delete(key, collection=collection)
+            return None
+        return value
 
-    @override
-    async def _put_managed_entry(
+    async def ttl(
+        self, key: str, *, collection: str | None = None
+    ) -> tuple[dict[str, Any] | None, float | None]:
+        await self.setup()
+        collection = self._collection(collection)
+        payload = await self._read_blob(self._blob_name(collection=collection, key=key))
+        if payload is None:
+            return None, None
+        value, ttl = self._decode(payload)
+        if value is None:
+            await self.delete(key, collection=collection)
+            return None, None
+        return value, ttl
+
+    async def put(
         self,
-        *,
         key: str,
-        collection: str,
-        managed_entry: ManagedEntry,
+        value: Mapping[str, Any],
+        *,
+        collection: str | None = None,
+        ttl: SupportsFloat | None = None,
     ) -> None:
-        json_value: str = self._serialization_adapter.dump_json(
-            entry=managed_entry, key=key, collection=collection
-        )
+        await self.setup()
+        collection = self._collection(collection)
         blob = self._container_client.get_blob_client(self._blob_name(collection=collection, key=key))
-        await blob.upload_blob(json_value.encode("utf-8"), overwrite=True)
+        await blob.upload_blob(self._encode(value, ttl), overwrite=True)
 
-    @override
-    async def _delete_managed_entry(self, *, key: str, collection: str) -> bool:
+    async def delete(self, key: str, *, collection: str | None = None) -> bool:
         from azure.core.exceptions import ResourceNotFoundError
 
+        await self.setup()
+        collection = self._collection(collection)
         blob = self._container_client.get_blob_client(self._blob_name(collection=collection, key=key))
         try:
             await blob.delete_blob()
         except ResourceNotFoundError:
             return False
         return True
+
+    async def get_many(
+        self, keys: Sequence[str], *, collection: str | None = None
+    ) -> list[dict[str, Any] | None]:
+        return [await self.get(key, collection=collection) for key in keys]
+
+    async def ttl_many(
+        self, keys: Sequence[str], *, collection: str | None = None
+    ) -> list[tuple[dict[str, Any] | None, float | None]]:
+        return [await self.ttl(key, collection=collection) for key in keys]
+
+    async def put_many(
+        self,
+        keys: Sequence[str],
+        values: Sequence[Mapping[str, Any]],
+        *,
+        collection: str | None = None,
+        ttl: SupportsFloat | None = None,
+    ) -> None:
+        for key, value in zip(keys, values, strict=True):
+            await self.put(key, value, collection=collection, ttl=ttl)
+
+    async def delete_many(self, keys: Sequence[str], *, collection: str | None = None) -> int:
+        deleted = 0
+        for key in keys:
+            if await self.delete(key, collection=collection):
+                deleted += 1
+        return deleted
+
+    async def keys(self, collection: str | None = None, *, limit: int | None = None) -> list[str]:
+        await self.setup()
+        collection = self._collection(collection)
+        prefix = f"{self._sanitizer.sanitize(collection)}/"
+        found: list[str] = []
+        async for blob in self._container_client.list_blobs(name_starts_with=prefix):
+            name = blob.name if hasattr(blob, "name") else str(blob)
+            if not name.endswith(".json"):
+                continue
+            found.append(name[len(prefix) : -5])
+            if limit is not None and len(found) >= limit:
+                break
+        return found
+
+    async def delete_blob_name(self, name: str) -> None:
+        from azure.core.exceptions import ResourceNotFoundError
+
+        await self.setup()
+        blob = self._container_client.get_blob_client(name)
+        try:
+            await blob.delete_blob()
+        except ResourceNotFoundError:
+            return
+
+
+class RefreshSerializedAzureProvider(AzureProvider):
+    """AzureProvider that serializes refresh-token exchange per refresh token.
+
+    FastMCP rotates refresh tokens by deleting the old JTI mapping after
+    issuing a new pair. Without a lock, two overlapping refreshes can both
+    observe the old mapping and both succeed. This lock is in-process: a
+    rolling deploy with two replicas can still overlap, which is why the
+    Container App stays at max replicas 1.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._refresh_exchange_locks: dict[str, asyncio.Lock] = {}
+        self._refresh_exchange_guard = asyncio.Lock()
+
+    async def _lock_for_refresh(self, token: str) -> asyncio.Lock:
+        async with self._refresh_exchange_guard:
+            lock = self._refresh_exchange_locks.get(token)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._refresh_exchange_locks[token] = lock
+            return lock
+
+    async def exchange_refresh_token(
+        self,
+        client: Any,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+    ) -> Any:
+        lock = await self._lock_for_refresh(refresh_token.token)
+        async with lock:
+            current = await self.load_refresh_token(client, refresh_token.token)
+            if current is None:
+                raise TokenError("invalid_grant", "Invalid refresh token")
+            return await super().exchange_refresh_token(client, current, scopes)
 
 
 class OAuthClientStorage:
@@ -193,7 +325,9 @@ class OAuthClientStorage:
     ACCOUNT_ENV = "OAUTH_STORAGE_ACCOUNT"
     CONTAINER_ENV = "OAUTH_STORAGE_CONTAINER"
     KEY_ENV = "OAUTH_STORAGE_ENCRYPTION_KEY"
+    PREVIOUS_KEY_ENV = "OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS"
     REQUIRE_ENV = "OAUTH_REQUIRE_DURABLE_STORAGE"
+    CONTAINER_APP_ENV = "CONTAINER_APP_NAME"
     DEFAULT_CONTAINER = "oauth-state"
 
     @staticmethod
@@ -202,9 +336,31 @@ class OAuthClientStorage:
         return (os.environ.get(name) or "").strip()
 
     @staticmethod
+    def parse_bool_flag(name: str) -> bool:
+        """Parse a boolean env flag. Unrecognized values refuse to start."""
+        raw = OAuthClientStorage.env_value(name)
+        if not raw:
+            return False
+        lowered = raw.lower()
+        if lowered in _TRUE:
+            return True
+        if lowered in _FALSE:
+            return False
+        raise SystemExit(
+            f"refusing to start: {name} must be one of 1/true/yes/0/false/no"
+        )
+
+    @staticmethod
+    def on_container_app() -> bool:
+        """True when Azure Container Apps has injected CONTAINER_APP_NAME."""
+        return bool(OAuthClientStorage.env_value(OAuthClientStorage.CONTAINER_APP_ENV))
+
+    @staticmethod
     def require_durable() -> bool:
-        """True when the production flag demands durable OAuth storage."""
-        return OAuthClientStorage.env_value(OAuthClientStorage.REQUIRE_ENV).lower() in _TRUE
+        """True when production or Container Apps demands durable OAuth storage."""
+        return OAuthClientStorage.parse_bool_flag(OAuthClientStorage.REQUIRE_ENV) or (
+            OAuthClientStorage.on_container_app()
+        )
 
     @staticmethod
     def any_storage_env_set() -> bool:
@@ -213,15 +369,26 @@ class OAuthClientStorage:
             OAuthClientStorage.env_value(OAuthClientStorage.ACCOUNT_ENV)
             or OAuthClientStorage.env_value(OAuthClientStorage.CONTAINER_ENV)
             or OAuthClientStorage.env_value(OAuthClientStorage.KEY_ENV)
+            or OAuthClientStorage.env_value(OAuthClientStorage.PREVIOUS_KEY_ENV)
         )
 
     @staticmethod
-    def wrap(store: AsyncKeyValue, encryption_key: str) -> FernetEncryptionWrapper:
-        """Encrypt values at rest with the configured Fernet key."""
+    def fernet_bundle(encryption_key: str, previous_key: str = "") -> MultiFernet:
+        """Encrypt with the current key; decrypt with current then previous."""
+        fernets = [Fernet(encryption_key.encode("ascii"))]
+        if previous_key:
+            fernets.append(Fernet(previous_key.encode("ascii")))
+        return MultiFernet(fernets)
+
+    @staticmethod
+    def wrap(
+        store: AsyncKeyValue, encryption_key: str, previous_key: str = ""
+    ) -> FernetEncryptionWrapper:
+        """Encrypt values at rest. Undecryptable entries are treated as missing."""
         return FernetEncryptionWrapper(
             key_value=store,
-            fernet=Fernet(encryption_key.encode("ascii")),
-            raise_on_decryption_error=True,
+            fernet=OAuthClientStorage.fernet_bundle(encryption_key, previous_key),
+            raise_on_decryption_error=False,
         )
 
     @staticmethod
@@ -236,50 +403,144 @@ class OAuthClientStorage:
         )
 
     @staticmethod
-    def validate_fernet_key(encryption_key: str) -> None:
+    def validate_fernet_key(encryption_key: str, env_name: str) -> None:
         """Refuse a key Fernet cannot load. Does not include the key in the error."""
         try:
             Fernet(encryption_key.encode("ascii"))
         except (ValueError, TypeError):
-            raise SystemExit(
-                "refusing to start: OAUTH_STORAGE_ENCRYPTION_KEY is not a valid Fernet key"
-            ) from None
+            raise SystemExit(f"refusing to start: {env_name} is not a valid Fernet key") from None
 
     @staticmethod
-    def probe(account_name: str, container_name: str) -> None:
-        """Confirm the Blob container is reachable. Production must not start on a dead backend.
+    def _fail_probe(exc: BaseException) -> None:
+        status = getattr(exc, "status_code", None)
+        logger.error(
+            "durable OAuth storage probe failed: %s status=%s",
+            type(exc).__name__,
+            status,
+        )
+        raise SystemExit(
+            "refusing to start: durable OAuth storage probe failed "
+            f"({type(exc).__name__}"
+            + (f", status {status}" if status is not None else "")
+            + "); production will not fall back to local disk or memory"
+        ) from exc
 
-        Uses the sync SDK so the later async store is not bound to a short-lived event loop.
+    @staticmethod
+    def _encrypt_canary(fernet: MultiFernet) -> bytes:
+        token = fernet.encrypt(json.dumps(_CANARY_PAYLOAD, separators=(",", ":")).encode("utf-8"))
+        wrapped = {
+            "__encrypted_data__": base64.b64encode(token).decode("ascii"),
+            "__encryption_version__": 1,
+        }
+        return json.dumps(wrapped, separators=(",", ":")).encode("utf-8")
+
+    @staticmethod
+    def _decrypt_canary(fernet: MultiFernet, payload: bytes) -> None:
+        wrapped = json.loads(payload.decode("utf-8"))
+        token = base64.b64decode(wrapped["__encrypted_data__"], validate=True)
+        decoded = json.loads(fernet.decrypt(token).decode("utf-8"))
+        if decoded != _CANARY_PAYLOAD:
+            raise ValueError("canary payload mismatch")
+
+    @staticmethod
+    def probe(
+        account_name: str,
+        container_name: str,
+        encryption_key: str,
+        previous_key: str = "",
+        *,
+        container_client: Any = None,
+    ) -> None:
+        """Write/read/delete a probe blob and verify the encryption canary.
+
+        Uses the sync SDK so the later async store is not bound to a short-lived
+        event loop. A wrong key or a read-only role fails startup.
         """
+        from azure.core.exceptions import ResourceNotFoundError
         from azure.identity import DefaultAzureCredential
         from azure.storage.blob import BlobServiceClient
 
-        credential = DefaultAzureCredential()
+        fernet = OAuthClientStorage.fernet_bundle(encryption_key, previous_key)
+        credential = None
+        service = None
         try:
-            service = BlobServiceClient(
-                account_url=f"https://{account_name}.blob.core.windows.net",
-                credential=credential,
-                retry_total=1,
-            )
-            service.get_container_client(container_name).get_container_properties()
+            if container_client is None:
+                credential = DefaultAzureCredential()
+                service = BlobServiceClient(
+                    account_url=f"https://{account_name}.blob.core.windows.net",
+                    credential=credential,
+                    retry_total=1,
+                )
+                container_client = service.get_container_client(container_name)
+            container_client.get_container_properties()
+
+            probe_name = f"{_PROBE_BLOB}-{uuid.uuid4().hex}"
+            probe_blob = container_client.get_blob_client(probe_name)
+            marker = b"oauth-storage-probe"
+            probe_blob.upload_blob(marker, overwrite=True)
+            read_back = probe_blob.download_blob().readall()
+            if read_back != marker:
+                raise ValueError("probe blob readback mismatch")
+            probe_blob.delete_blob()
+
+            canary_blob = container_client.get_blob_client(_CANARY_BLOB)
+            try:
+                existing = canary_blob.download_blob().readall()
+            except ResourceNotFoundError:
+                canary_blob.upload_blob(
+                    OAuthClientStorage._encrypt_canary(fernet), overwrite=True
+                )
+            else:
+                OAuthClientStorage._decrypt_canary(fernet, existing)
+                canary_blob.upload_blob(
+                    OAuthClientStorage._encrypt_canary(
+                        OAuthClientStorage.fernet_bundle(encryption_key)
+                    ),
+                    overwrite=True,
+                )
+        except SystemExit:
+            raise
         except Exception as exc:
-            raise SystemExit(
-                "refusing to start: durable OAuth storage is unreachable; "
-                "production will not fall back to local disk or memory"
-            ) from exc
+            OAuthClientStorage._fail_probe(exc)
         finally:
-            credential.close()
-            close = getattr(service, "close", None) if "service" in locals() else None
-            if close is not None:
-                close()
+            if credential is not None:
+                credential.close()
+            if service is not None:
+                service.close()
+
+    @staticmethod
+    async def cleanup_expired(store: AsyncKeyValue) -> int:
+        """Delete expired OAuth transactions and authorization codes.
+
+        Client registrations are left in place. Encrypted wrappers hide expiry
+        inside the ciphertext, so this walks the underlying Blob store.
+        """
+        inner = store.key_value if isinstance(store, FernetEncryptionWrapper) else store
+        if not isinstance(inner, AzureBlobStore):
+            return 0
+        removed = 0
+        sanitizer = AzureBlobSanitizationStrategy()
+        for collection in _EXPIRED_COLLECTIONS:
+            prefix = f"{sanitizer.sanitize(collection)}/"
+            await inner.setup()
+            async for blob in inner._container_client.list_blobs(name_starts_with=prefix):
+                name = blob.name if hasattr(blob, "name") else str(blob)
+                payload = await inner._read_blob(name)
+                if payload is None:
+                    continue
+                value, _ttl = inner._decode(payload)
+                if value is None:
+                    await inner.delete_blob_name(name)
+                    removed += 1
+        return removed
 
     @staticmethod
     def build(*, probe: bool | None = None) -> AsyncKeyValue | None:
         """Return encrypted Blob storage, or None to keep FastMCP's local disk store.
 
         None is allowed only when durable storage is not required. Production
-        refuses that fallback. When durable storage is configured, a failed
-        probe refuses to start instead of substituting memory or local disk.
+        and Container Apps refuse that fallback. A failed probe refuses to
+        start instead of substituting memory or local disk.
         """
         account = OAuthClientStorage.env_value(OAuthClientStorage.ACCOUNT_ENV)
         container = (
@@ -287,15 +548,15 @@ class OAuthClientStorage:
             or OAuthClientStorage.DEFAULT_CONTAINER
         )
         encryption_key = OAuthClientStorage.env_value(OAuthClientStorage.KEY_ENV)
+        previous_key = OAuthClientStorage.env_value(OAuthClientStorage.PREVIOUS_KEY_ENV)
         require = OAuthClientStorage.require_durable()
         should_probe = require if probe is None else probe
 
         if not OAuthClientStorage.any_storage_env_set():
             if require:
                 raise SystemExit(
-                    "refusing to start: OAUTH_REQUIRE_DURABLE_STORAGE is set but durable "
-                    "OAuth storage is not configured; set OAUTH_STORAGE_ACCOUNT and "
-                    "OAUTH_STORAGE_ENCRYPTION_KEY"
+                    "refusing to start: durable OAuth storage is required but not "
+                    "configured; set OAUTH_STORAGE_ACCOUNT and OAUTH_STORAGE_ENCRYPTION_KEY"
                 )
             warning = (
                 "OAuth client storage is using FastMCP's local encrypted disk store; "
@@ -327,7 +588,11 @@ class OAuthClientStorage:
                 "refusing to start: OAUTH_STORAGE_CONTAINER must be 3-63 lowercase letters, "
                 "digits, or hyphens, and cannot start or end with a hyphen"
             )
-        OAuthClientStorage.validate_fernet_key(encryption_key)
+        OAuthClientStorage.validate_fernet_key(encryption_key, OAuthClientStorage.KEY_ENV)
+        if previous_key:
+            OAuthClientStorage.validate_fernet_key(
+                previous_key, OAuthClientStorage.PREVIOUS_KEY_ENV
+            )
 
         logger.info(
             "OAuth client storage: encrypted Azure Blob %s / %s",
@@ -337,7 +602,8 @@ class OAuthClientStorage:
         storage = OAuthClientStorage.wrap(
             OAuthClientStorage.azure_blob_store(account, container),
             encryption_key,
+            previous_key,
         )
         if should_probe:
-            OAuthClientStorage.probe(account, container)
+            OAuthClientStorage.probe(account, container, encryption_key, previous_key)
         return storage

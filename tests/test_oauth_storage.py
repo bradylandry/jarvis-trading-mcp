@@ -1,21 +1,36 @@
 """Durable OAuth client_storage wiring, fallback, production guard, and simulated restart."""
+import asyncio
 import os
+import secrets
 import subprocess
 import sys
+import time
 import unittest
+from contextlib import asynccontextmanager
 
-from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from azure.core.exceptions import ResourceNotFoundError
 from cryptography.fernet import Fernet
-from fastmcp.server.auth.oauth_proxy.models import ProxyDCRClient, UpstreamTokenSet
-from fastmcp.server.auth.providers.azure import AzureProvider
+from fastmcp.server.auth.oauth_proxy.models import (
+    JTIMapping,
+    ProxyDCRClient,
+    RefreshTokenMetadata,
+    UpstreamTokenSet,
+)
 from key_value.aio.stores.memory import MemoryStore
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
+from mcp.server.auth.provider import AccessToken, RefreshToken, TokenError
 
-from friend_mcp.oauth_storage import AzureBlobStore, OAuthClientStorage
+from friend_mcp.oauth_storage import (
+    AzureBlobSanitizationStrategy,
+    AzureBlobStore,
+    OAuthClientStorage,
+    RefreshSerializedAzureProvider,
+)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECRET = "fake-client-secret-value-0123"
 FERNET_KEY = Fernet.generate_key().decode("ascii")
+FERNET_KEY_OLD = Fernet.generate_key().decode("ascii")
 
 SIGNIN = {
     "AUTH_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
@@ -32,8 +47,11 @@ CODE = (
 
 
 def start(extra):
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("AUTH_", "JARVIS_", "KEY_VAULT", "ALLOW_", "OAUTH_"))}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("AUTH_", "JARVIS_", "KEY_VAULT", "ALLOW_", "OAUTH_", "CONTAINER_APP"))
+    }
     env.update(
         PYTHONPATH=REPO,
         JARVIS_TRADING_TOKEN="fake",
@@ -44,18 +62,8 @@ def start(extra):
         HOST="0.0.0.0",
     )
     env.update(extra)
-    return subprocess.run([sys.executable, "-c", CODE], env=env, capture_output=True,
-                          text=True, timeout=120)
-
-
-def provider_with_storage(storage):
-    return AzureProvider(
-        client_id=SIGNIN["AUTH_CLIENT_ID"],
-        client_secret=SIGNIN["AUTH_CLIENT_SECRET"],
-        tenant_id=SIGNIN["AUTH_TENANT_ID"],
-        required_scopes=["read"],
-        base_url=SIGNIN["PUBLIC_BASE_URL"],
-        client_storage=storage,
+    return subprocess.run(
+        [sys.executable, "-c", CODE], env=env, capture_output=True, text=True, timeout=120
     )
 
 
@@ -66,18 +74,31 @@ class FakeDownloader:
     async def readall(self):
         return self._data
 
+    def readall_sync(self):
+        return self._data
+
 
 class FakeBlob:
-    def __init__(self, blobs, name):
+    def __init__(self, blobs, name, writable=True):
         self._blobs = blobs
         self._name = name
+        self._writable = writable
 
     async def download_blob(self):
         if self._name not in self._blobs:
             raise ResourceNotFoundError("missing blob")
         return FakeDownloader(self._blobs[self._name])
 
+    def download_blob_sync(self):
+        if self._name not in self._blobs:
+            raise ResourceNotFoundError("missing blob")
+        return FakeDownloader(self._blobs[self._name])
+
     async def upload_blob(self, data, overwrite=True):
+        if not self._writable:
+            err = ResourceNotFoundError("read only")
+            err.status_code = 403
+            raise err
         payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
         self._blobs[self._name] = bytes(payload)
 
@@ -87,38 +108,198 @@ class FakeBlob:
         del self._blobs[self._name]
 
 
+class SyncDownloader:
+    def __init__(self, data):
+        self._data = data
+
+    def readall(self):
+        return self._data
+
+
+class SyncFakeBlob(FakeBlob):
+    def download_blob(self):
+        if self._name not in self._blobs:
+            raise ResourceNotFoundError("missing blob")
+        return SyncDownloader(self._blobs[self._name])
+
+    def upload_blob(self, data, overwrite=True):
+        if not self._writable:
+            err = ResourceNotFoundError("read only")
+            err.status_code = 403
+            raise err
+        payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+        self._blobs[self._name] = bytes(payload)
+
+    def delete_blob(self):
+        if self._name not in self._blobs:
+            raise ResourceNotFoundError("missing blob")
+        del self._blobs[self._name]
+
+
+class FakeBlobName:
+    def __init__(self, name):
+        self.name = name
+
+
 class FakeContainer:
     """In-memory stand-in for an Azure Blob container."""
 
-    def __init__(self):
+    def __init__(self, writable=True):
         self.blobs = {}
-        self.created = False
-        self.fail_properties = False
-
-    async def create_container(self):
-        if self.created:
-            raise ResourceExistsError("exists")
-        self.created = True
+        self.writable = writable
+        self.missing = False
 
     async def get_container_properties(self):
-        if self.fail_properties or not self.created:
+        if self.missing:
             raise ResourceNotFoundError("missing container")
         return {"name": "oauth-state"}
 
     def get_blob_client(self, name):
-        return FakeBlob(self.blobs, name)
+        return FakeBlob(self.blobs, name, writable=self.writable)
+
+    async def list_blobs(self, name_starts_with=""):
+        for name in list(self.blobs):
+            if name.startswith(name_starts_with):
+                yield FakeBlobName(name)
+
+
+class SyncFakeContainer(FakeContainer):
+    def get_container_properties(self):
+        if self.missing:
+            raise ResourceNotFoundError("missing container")
+        return {"name": "oauth-state"}
+
+    def get_blob_client(self, name):
+        return SyncFakeBlob(self.blobs, name, writable=self.writable)
+
+
+class FakeVerifier:
+    async def verify_token(self, token: str):
+        return AccessToken(
+            token=token,
+            client_id=SIGNIN["AUTH_CLIENT_ID"],
+            scopes=["api://00000000-0000-0000-0000-000000000001/read"],
+            expires_at=int(time.time()) + 3600,
+        )
+
+
+class FakeOAuthClient:
+    async def refresh_token(self, url=None, refresh_token=None, scope=None, **kwargs):
+        await asyncio.sleep(0.05)
+        return {
+            "access_token": "entra-access-refreshed",
+            "refresh_token": "entra-refresh-refreshed",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+            "scope": "api://00000000-0000-0000-0000-000000000001/read",
+        }
+
+    async def aclose(self):
+        return None
+
+
+def provider_with_storage(storage):
+    provider = RefreshSerializedAzureProvider(
+        client_id=SIGNIN["AUTH_CLIENT_ID"],
+        client_secret=SIGNIN["AUTH_CLIENT_SECRET"],
+        tenant_id=SIGNIN["AUTH_TENANT_ID"],
+        required_scopes=["read"],
+        base_url=SIGNIN["PUBLIC_BASE_URL"],
+        client_storage=storage,
+    )
+    provider.set_mcp_path("/mcp")
+    provider._token_validator = FakeVerifier()
+
+    @asynccontextmanager
+    async def fake_upstream():
+        client = FakeOAuthClient()
+        try:
+            yield client
+        finally:
+            await client.aclose()
+
+    provider._upstream_oauth_client = fake_upstream
+    return provider
+
+
+async def issue_tokens(provider, client_id="client-1"):
+    client = ProxyDCRClient(
+        client_id=client_id,
+        redirect_uris=["http://127.0.0.1:9999/callback"],
+        client_name="restart-test",
+    )
+    await provider._client_store.put(key=client.client_id, value=client)
+    upstream_id = secrets.token_urlsafe(32)
+    access_jti = secrets.token_urlsafe(32)
+    refresh_jti = secrets.token_urlsafe(32)
+    now = time.time()
+    await provider._upstream_token_store.put(
+        key=upstream_id,
+        value=UpstreamTokenSet(
+            upstream_token_id=upstream_id,
+            access_token="entra-access-token-value",
+            refresh_token="entra-refresh-token-value",
+            refresh_token_expires_at=now + 3600,
+            expires_at=now + 3600,
+            token_type="Bearer",
+            scope="api://00000000-0000-0000-0000-000000000001/read",
+            client_id=client.client_id,
+            created_at=now,
+            raw_token_data={"token_type": "Bearer"},
+        ),
+        ttl=3600,
+    )
+    await provider._jti_mapping_store.put(
+        key=access_jti,
+        value=JTIMapping(jti=access_jti, upstream_token_id=upstream_id, created_at=now),
+        ttl=3600,
+    )
+    await provider._jti_mapping_store.put(
+        key=refresh_jti,
+        value=JTIMapping(jti=refresh_jti, upstream_token_id=upstream_id, created_at=now),
+        ttl=3600,
+    )
+    access = provider.jwt_issuer.issue_access_token(
+        client_id=client.client_id,
+        scopes=["api://00000000-0000-0000-0000-000000000001/read"],
+        jti=access_jti,
+        expires_in=3600,
+    )
+    refresh = provider.jwt_issuer.issue_refresh_token(
+        client_id=client.client_id,
+        scopes=["api://00000000-0000-0000-0000-000000000001/read"],
+        jti=refresh_jti,
+        expires_in=3600,
+    )
+    from fastmcp.server.auth.oauth_proxy.models import _hash_token
+
+    await provider._refresh_token_store.put(
+        key=_hash_token(refresh),
+        value=RefreshTokenMetadata(
+            client_id=client.client_id,
+            scopes=["api://00000000-0000-0000-0000-000000000001/read"],
+            expires_at=int(now) + 3600,
+            created_at=now,
+        ),
+        ttl=3600,
+    )
+    return client, access, refresh, access_jti, refresh_jti
 
 
 class OAuthStorageBuildTests(unittest.TestCase):
     def setUp(self):
-        self._saved = {k: os.environ.get(k) for k in list(os.environ) if k.startswith("OAUTH_")}
+        self._saved = {
+            k: os.environ.get(k)
+            for k in list(os.environ)
+            if k.startswith(("OAUTH_", "CONTAINER_APP"))
+        }
         for k in list(os.environ):
-            if k.startswith("OAUTH_"):
+            if k.startswith(("OAUTH_", "CONTAINER_APP")):
                 os.environ.pop(k, None)
 
     def tearDown(self):
         for k in list(os.environ):
-            if k.startswith("OAUTH_"):
+            if k.startswith(("OAUTH_", "CONTAINER_APP")):
                 os.environ.pop(k, None)
         for k, v in self._saved.items():
             if v is not None:
@@ -146,8 +327,19 @@ class OAuthStorageBuildTests(unittest.TestCase):
         os.environ["OAUTH_REQUIRE_DURABLE_STORAGE"] = "1"
         with self.assertRaises(SystemExit) as cm:
             OAuthClientStorage.build()
+        self.assertIn("durable OAuth storage is required", str(cm.exception))
+
+    def test_container_app_name_requires_durable_storage(self):
+        os.environ["CONTAINER_APP_NAME"] = "jarvis-trading-mcp"
+        with self.assertRaises(SystemExit) as cm:
+            OAuthClientStorage.build()
+        self.assertIn("durable OAuth storage is required", str(cm.exception))
+
+    def test_unrecognized_boolean_flag_refuses(self):
+        os.environ["OAUTH_REQUIRE_DURABLE_STORAGE"] = "maybe"
+        with self.assertRaises(SystemExit) as cm:
+            OAuthClientStorage.require_durable()
         self.assertIn("OAUTH_REQUIRE_DURABLE_STORAGE", str(cm.exception))
-        self.assertIn("OAUTH_STORAGE_ACCOUNT", str(cm.exception))
 
     def test_half_set_account_without_key_refuses(self):
         os.environ["OAUTH_STORAGE_ACCOUNT"] = "stjarvismcpoauth"
@@ -171,8 +363,73 @@ class OAuthStorageBuildTests(unittest.TestCase):
         os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
         with self.assertRaises(SystemExit) as cm:
             OAuthClientStorage.build()
-        self.assertIn("unreachable", str(cm.exception))
+        self.assertIn("probe failed", str(cm.exception))
         self.assertIn("will not fall back", str(cm.exception))
+
+    def test_probe_write_read_delete_and_canary(self):
+        container = SyncFakeContainer()
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth",
+            "oauth-state",
+            FERNET_KEY,
+            container_client=container,
+        )
+        self.assertIn("_meta/encryption-canary.json", container.blobs)
+        self.assertFalse(any(name.startswith("_meta/startup-probe") for name in container.blobs))
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth",
+            "oauth-state",
+            FERNET_KEY,
+            container_client=container,
+        )
+
+    def test_probe_wrong_key_fails(self):
+        container = SyncFakeContainer()
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth", "oauth-state", FERNET_KEY, container_client=container
+        )
+        with self.assertRaises(SystemExit) as cm:
+            OAuthClientStorage.probe(
+                "stjarvismcpoauth",
+                "oauth-state",
+                FERNET_KEY_OLD,
+                container_client=container,
+            )
+        self.assertIn("probe failed", str(cm.exception))
+
+    def test_probe_previous_key_decrypts_canary(self):
+        container = SyncFakeContainer()
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth", "oauth-state", FERNET_KEY_OLD, container_client=container
+        )
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth",
+            "oauth-state",
+            FERNET_KEY,
+            FERNET_KEY_OLD,
+            container_client=container,
+        )
+
+    def test_probe_read_only_fails(self):
+        container = SyncFakeContainer(writable=False)
+        with self.assertRaises(SystemExit) as cm:
+            OAuthClientStorage.probe(
+                "stjarvismcpoauth", "oauth-state", FERNET_KEY, container_client=container
+            )
+        self.assertIn("probe failed", str(cm.exception))
+
+
+class SanitizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reserved_prefix_and_token_urlsafe_keys_round_trip(self):
+        store = AzureBlobStore(container_client=FakeContainer())
+        keys = ["H_abc", "S_abc", secrets.token_urlsafe(32), secrets.token_urlsafe(32)]
+        for key in keys:
+            await store.put(key, {"k": key}, collection="mcp-jti-mappings")
+            got = await store.get(key, collection="mcp-jti-mappings")
+            self.assertEqual(got, {"k": key})
+        strategy = AzureBlobSanitizationStrategy()
+        self.assertTrue(strategy.sanitize("H_abc").startswith("H_"))
+        self.assertNotEqual(strategy.sanitize("H_abc"), "H_abc")
 
 
 class OAuthStorageStartupTests(unittest.TestCase):
@@ -189,14 +446,23 @@ class OAuthStorageStartupTests(unittest.TestCase):
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
         self.assertNotIn("WOULD SERVE", out)
-        self.assertIn("OAUTH_REQUIRE_DURABLE_STORAGE", out)
+        self.assertIn("durable OAuth storage is required", out)
+
+    def test_container_app_name_without_storage_refuses(self):
+        r = start({**SIGNIN, "CONTAINER_APP_NAME": "jarvis-trading-mcp"})
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertNotIn("WOULD SERVE", out)
+        self.assertIn("durable OAuth storage is required", out)
 
     def test_configured_storage_without_production_flag_starts(self):
-        r = start({
-            **SIGNIN,
-            "OAUTH_STORAGE_ACCOUNT": "stjarvismcpoauth",
-            "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET_KEY,
-        })
+        r = start(
+            {
+                **SIGNIN,
+                "OAUTH_STORAGE_ACCOUNT": "stjarvismcpoauth",
+                "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET_KEY,
+            }
+        )
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("WOULD SERVE", out)
@@ -205,105 +471,146 @@ class OAuthStorageStartupTests(unittest.TestCase):
         self.assertNotIn("local encrypted disk store", out)
 
     def test_production_unreachable_storage_refuses_without_fallback(self):
-        r = start({
-            **SIGNIN,
-            "OAUTH_STORAGE_ACCOUNT": "stjarvismcpoauth",
-            "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET_KEY,
-            "OAUTH_REQUIRE_DURABLE_STORAGE": "1",
-        })
+        r = start(
+            {
+                **SIGNIN,
+                "OAUTH_STORAGE_ACCOUNT": "stjarvismcpoauth",
+                "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET_KEY,
+                "OAUTH_REQUIRE_DURABLE_STORAGE": "1",
+            }
+        )
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
         self.assertNotIn("WOULD SERVE", out)
-        self.assertIn("unreachable", out)
+        self.assertIn("probe failed", out)
         self.assertNotIn("local encrypted disk store", out)
         self.assertNotIn(FERNET_KEY, out)
 
 
 class SimulatedRestartTests(unittest.IsolatedAsyncioTestCase):
-    async def test_fresh_provider_reads_client_and_token_from_shared_store(self):
+    async def test_provider_b_validates_access_and_refresh_from_provider_a(self):
         backend = MemoryStore()
-        storage_a = OAuthClientStorage.wrap(backend, FERNET_KEY)
-        first = provider_with_storage(storage_a)
+        first = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY))
+        client, access, refresh, access_jti, refresh_jti = await issue_tokens(first)
 
-        client = ProxyDCRClient(
-            client_id="https://claude.ai/oauth/claude-code-client-metadata",
-            redirect_uris=["http://127.0.0.1:9999/callback"],
-            client_name="restart-test",
+        second = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY))
+        loaded = await second.load_access_token(access)
+        self.assertIsNotNone(loaded)
+        mapping = await second._jti_mapping_store.get(key=access_jti)
+        self.assertIsNotNone(mapping)
+        refresh_meta = await second.load_refresh_token(client, refresh)
+        self.assertIsNotNone(refresh_meta)
+        self.assertEqual(refresh_meta.client_id, client.client_id)
+
+        refreshed = await second.exchange_refresh_token(
+            client,
+            RefreshToken(
+                token=refresh,
+                client_id=client.client_id,
+                scopes=refresh_meta.scopes,
+                expires_at=refresh_meta.expires_at,
+            ),
+            refresh_meta.scopes,
         )
-        token = UpstreamTokenSet(
-            upstream_token_id="upstream-1",
-            access_token="entra-access-token-value",
-            refresh_token="entra-refresh-token-value",
-            refresh_token_expires_at=None,
-            expires_at=2_000_000_000.0,
-            token_type="Bearer",
-            scope="api://00000000-0000-0000-0000-000000000001/read",
-            client_id=client.client_id,
-            created_at=1_700_000_000.0,
-            raw_token_data={"token_type": "Bearer"},
+        self.assertTrue(refreshed.access_token)
+        self.assertTrue(refreshed.refresh_token)
+        self.assertNotEqual(refreshed.refresh_token, refresh)
+        self.assertIsNone(await second._jti_mapping_store.get(key=refresh_jti))
+        self.assertIsNotNone(await second.load_access_token(refreshed.access_token))
+
+    async def test_expired_mapping_is_not_valid_after_restart(self):
+        backend = MemoryStore()
+        first = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY))
+        client, access, refresh, access_jti, _refresh_jti = await issue_tokens(first)
+        await first._jti_mapping_store.put(
+            key=access_jti,
+            value=JTIMapping(
+                jti=access_jti,
+                upstream_token_id="gone",
+                created_at=time.time(),
+            ),
+            ttl=0.01,
         )
-        await first._client_store.put(key=client.client_id, value=client)
-        await first._upstream_token_store.put(key=token.upstream_token_id, value=token)
+        await asyncio.sleep(0.05)
+        second = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY))
+        self.assertIsNone(await second.load_access_token(access))
 
-        storage_b = OAuthClientStorage.wrap(backend, FERNET_KEY)
-        second = provider_with_storage(storage_b)
-        got_client = await second._client_store.get(key=client.client_id)
-        got_token = await second._upstream_token_store.get(key=token.upstream_token_id)
-
-        self.assertIsNotNone(got_client)
-        self.assertEqual(got_client.client_name, "restart-test")
-        self.assertIsNotNone(got_token)
-        self.assertEqual(got_token.access_token, "entra-access-token-value")
-        self.assertEqual(got_token.refresh_token, "entra-refresh-token-value")
-
-        raw = await backend.get(
-            key=client.client_id, collection="mcp-oauth-proxy-clients"
+    async def test_previous_key_still_decrypts_after_rotation(self):
+        backend = MemoryStore()
+        first = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY_OLD))
+        _client, access, _refresh, _ajti, _rjti = await issue_tokens(first)
+        second = provider_with_storage(
+            OAuthClientStorage.wrap(backend, FERNET_KEY, FERNET_KEY_OLD)
         )
-        self.assertIsNotNone(raw)
-        self.assertIn("__encrypted_data__", raw)
-        self.assertNotIn("restart-test", str(raw))
+        loaded = await second.load_access_token(access)
+        self.assertIsNotNone(loaded)
+
+    async def test_wrong_key_does_not_raise_on_read(self):
+        backend = MemoryStore()
+        first = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY_OLD))
+        _client, access, _refresh, _ajti, _rjti = await issue_tokens(first)
+        second = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY))
+        self.assertIsNone(await second.load_access_token(access))
 
     async def test_blob_stand_in_survives_new_store_instance(self):
         container = FakeContainer()
         first = provider_with_storage(
-            OAuthClientStorage.wrap(
-                AzureBlobStore(container_client=container),
-                FERNET_KEY,
-            )
+            OAuthClientStorage.wrap(AzureBlobStore(container_client=container), FERNET_KEY)
         )
-        client = ProxyDCRClient(
-            client_id="client-blob",
-            redirect_uris=["http://127.0.0.1:9999/callback"],
-            client_name="blob-restart",
-        )
-        token = UpstreamTokenSet(
-            upstream_token_id="upstream-blob",
-            access_token="blob-access",
-            refresh_token="blob-refresh",
-            refresh_token_expires_at=None,
-            expires_at=2_000_000_000.0,
-            token_type="Bearer",
-            scope="read",
-            client_id=client.client_id,
-            created_at=1_700_000_000.0,
-        )
-        await first._client_store.put(key=client.client_id, value=client)
-        await first._upstream_token_store.put(key=token.upstream_token_id, value=token)
-
+        client, access, refresh, _ajti, _rjti = await issue_tokens(first, client_id="client-blob")
         second = provider_with_storage(
-            OAuthClientStorage.wrap(
-                AzureBlobStore(container_client=container),
-                FERNET_KEY,
-            )
+            OAuthClientStorage.wrap(AzureBlobStore(container_client=container), FERNET_KEY)
         )
-        got_client = await second._client_store.get(key=client.client_id)
-        got_token = await second._upstream_token_store.get(key=token.upstream_token_id)
-        self.assertEqual(got_client.client_name, "blob-restart")
-        self.assertEqual(got_token.access_token, "blob-access")
-        self.assertTrue(any(name.endswith(".json") for name in container.blobs))
+        self.assertIsNotNone(await second.load_access_token(access))
+        self.assertIsNotNone(await second.load_refresh_token(client, refresh))
         joined = b"".join(container.blobs.values())
-        self.assertNotIn(b"blob-access", joined)
-        self.assertNotIn(b"blob-restart", joined)
+        self.assertNotIn(b"entra-access-token-value", joined)
+
+    async def test_concurrent_refresh_only_one_succeeds(self):
+        backend = MemoryStore()
+        provider = provider_with_storage(OAuthClientStorage.wrap(backend, FERNET_KEY))
+        client, _access, refresh, _ajti, _rjti = await issue_tokens(provider)
+        meta = await provider.load_refresh_token(client, refresh)
+        token = RefreshToken(
+            token=refresh,
+            client_id=client.client_id,
+            scopes=meta.scopes,
+            expires_at=meta.expires_at,
+        )
+
+        async def once():
+            try:
+                return await provider.exchange_refresh_token(client, token, meta.scopes)
+            except TokenError:
+                return None
+
+        results = await asyncio.gather(once(), once())
+        successes = [r for r in results if r is not None]
+        self.assertEqual(len(successes), 1)
+
+    async def test_cleanup_removes_expired_codes_not_clients(self):
+        container = FakeContainer()
+        store = AzureBlobStore(container_client=container)
+        wrapped = OAuthClientStorage.wrap(store, FERNET_KEY)
+        await store.put("client-keep", {"client_id": "client-keep"}, collection="mcp-oauth-proxy-clients")
+        await store.put(
+            "code-expired",
+            {"code": "code-expired"},
+            collection="mcp-authorization-codes",
+            ttl=0.01,
+        )
+        await store.put(
+            "txn-live",
+            {"txn_id": "txn-live"},
+            collection="mcp-oauth-transactions",
+            ttl=3600,
+        )
+        await asyncio.sleep(0.05)
+        removed = await OAuthClientStorage.cleanup_expired(wrapped)
+        self.assertGreaterEqual(removed, 1)
+        self.assertIsNotNone(await store.get("client-keep", collection="mcp-oauth-proxy-clients"))
+        self.assertIsNone(await store.get("code-expired", collection="mcp-authorization-codes"))
+        self.assertIsNotNone(await store.get("txn-live", collection="mcp-oauth-transactions"))
 
 
 if __name__ == "__main__":

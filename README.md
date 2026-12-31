@@ -271,7 +271,8 @@ to avoid leaking upstream content into your context.
   tenant. The full setup runbook (tenant, app registration, the
   `requestedAccessTokenVersion=2` gotcha) lives in Brady's notes.
 - Deps are pinned in `requirements.txt` / `pyproject.toml`: `fastmcp`,
-  `httpx`, `azure-identity`, `azure-keyvault-secrets`, `azure-storage-blob`.
+  `httpx`, `azure-identity`, `azure-keyvault-secrets`, `azure-storage-blob`,
+  `py-key-value-aio`, `cryptography`.
 
 ## License
 

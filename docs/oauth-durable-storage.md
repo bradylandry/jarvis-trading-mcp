@@ -20,38 +20,52 @@ App managed identity (`DefaultAzureCredential`).
 Azure Files is not used. SMB locking is a poor fit for this OAuth state, and
 SQLite must never be placed on a Files share. Blob needs no volume mount.
 
-JWT signing and the default disk-store encryption key still derive from
-`AUTH_CLIENT_SECRET`. Leave that secret unchanged. Durable storage uses a
-separate Fernet key so the two secrets can be managed independently. Keep
-`OAUTH_STORAGE_ENCRYPTION_KEY` unchanged too, or existing blobs cannot be
-decrypted and users must sign in again.
+JWT signing still derives from `AUTH_CLIENT_SECRET`. Leave that secret
+unchanged. Durable storage uses a separate Fernet key. Rotate that key with
+`OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` (see below). A decrypt miss is treated
+as a missing entry, so the client re-registers and the user signs in again
+instead of the process crashing.
 
-The helper lives in `friend_mcp/oauth_storage.py` as a class with static
-methods and no dependency on this server's tools, so vault-mcp can reuse it.
+The helper lives in `friend_mcp/oauth_storage.py` so vault-mcp can reuse it.
 
 ## Runtime behaviour
 
 | Environment | Storage env | Result |
 | --- | --- | --- |
-| Local (`OAUTH_REQUIRE_DURABLE_STORAGE` unset) | unset | FastMCP local encrypted disk store, plus a startup warning |
+| Local (`OAUTH_REQUIRE_DURABLE_STORAGE` unset, no `CONTAINER_APP_NAME`) | unset | FastMCP local encrypted disk store, plus a startup warning |
 | Any | account + Fernet key set | Encrypted Azure Blob store via managed identity |
 | Any | only some storage vars set | Process refuses to start |
-| Production (`OAUTH_REQUIRE_DURABLE_STORAGE=1`) | unset | Process refuses to start |
-| Production | set, but container unreachable | Process refuses to start; no fallback to local disk or memory |
+| Production (`OAUTH_REQUIRE_DURABLE_STORAGE=1` or `CONTAINER_APP_NAME` set) | unset | Process refuses to start |
+| Production | set, but probe fails | Process refuses to start; no fallback to local disk or memory |
 
-`OAUTH_STORAGE_CONTAINER` defaults to `oauth-state`.
+`OAUTH_STORAGE_CONTAINER` defaults to `oauth-state`. The container must already
+exist; the server does not create it.
+
+Startup probe, when durable storage is required:
+
+1. Confirm the container exists.
+2. Write, read back, and delete a probe blob (fails a read-only role).
+3. Decrypt a persistent canary blob, creating it if absent (fails a wrong key).
 
 After the first deploy of this change, **existing users must sign in once
 more**. Their current tokens live on the old container disk, which this store
 does not read.
 
+Refresh-token exchange is serialized per refresh token inside one process.
+`deploy.sh` keeps `--max-replicas 1`. A rolling deploy that briefly runs two
+revisions can still overlap across processes; keep that window short.
+
+Expired OAuth transactions and authorization codes are deleted on startup.
+Client registrations are left in place.
+
 ## `deploy.sh` env updates
 
-The auth update uses `--set-env-vars`, which merges into the Container App's
-existing environment. `--replace-env-vars` replaces the whole list, so a
-rerun would drop `KEY_VAULT_URL`, `JARVIS_TRADING_API`,
-`JARVIS_TOKEN_SECRET_NAME`, and the durable OAuth storage settings. Do not
-switch that update back to `--replace-env-vars`.
+`az containerapp update` does not take `--secrets`. The script writes secrets
+with `az containerapp secret set`, then updates with `--set-env-vars` and
+`--image`. `--set-env-vars` merges into the existing environment.
+`--replace-env-vars` would drop `KEY_VAULT_URL`, `JARVIS_*`, and the durable
+OAuth storage settings. An existing app is updated with `--image` so a rerun
+rolls out the new build without wiping env vars.
 
 ## One-time Azure setup
 
@@ -72,8 +86,8 @@ CONTAINER_NAME="oauth-state"
 
 az account set --subscription "$SUBSCRIPTION"
 
-# Storage account with Blob service. Shared-key access can stay enabled;
-# the app authenticates with managed identity, not the account key.
+# Storage account with Blob service. Disable shared-key access; the app
+# authenticates with managed identity.
 az storage account create \
   --name "$STORAGE_ACCOUNT" \
   --resource-group "$RG" \
@@ -81,9 +95,10 @@ az storage account create \
   --sku Standard_LRS \
   --kind StorageV2 \
   --min-tls-version TLS1_2 \
-  --allow-blob-public-access false
+  --allow-blob-public-access false \
+  --allow-shared-key-access false
 
-# Private container for OAuth proxy state.
+# Private container for OAuth proxy state. The server does not create it.
 az storage container create \
   --name "$CONTAINER_NAME" \
   --account-name "$STORAGE_ACCOUNT" \
@@ -94,14 +109,12 @@ az storage container create \
 PID=$(az containerapp show -n "$APP" -g "$RG" --query identity.principalId -o tsv)
 STORAGE_ID=$(az storage account show -n "$STORAGE_ACCOUNT" -g "$RG" --query id -o tsv)
 
-# Data-plane role. Owner/Contributor on the account is not enough for Entra
-# blob access. Scope is the storage account; narrow to the container if you prefer:
-#   ${STORAGE_ID}/blobServices/default/containers/${CONTAINER_NAME}
+# Data-plane role, scoped to the container by default.
 az role assignment create \
   --assignee-object-id "$PID" \
   --assignee-principal-type ServicePrincipal \
   --role "Storage Blob Data Contributor" \
-  --scope "$STORAGE_ID"
+  --scope "${STORAGE_ID}/blobServices/default/containers/${CONTAINER_NAME}"
 
 # Fernet key for encryption at rest. Store it as a Container App secret.
 # Generate with:
@@ -121,8 +134,19 @@ Then set the Container App env (or re-run `deploy.sh` with the vars below):
 - `OAUTH_REQUIRE_DURABLE_STORAGE` = `1`
 
 `deploy.sh` does **not** create the storage account, container, or role
-assignment. It only refuses to enable auth without the storage account and
-Fernet key, then writes those settings onto the app with `--set-env-vars`.
+assignment.
+
+## Key rotation
+
+1. Generate a new Fernet key.
+2. Set `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to the current key and
+   `OAUTH_STORAGE_ENCRYPTION_KEY` to the new key (both as Container App secrets).
+3. Redeploy. New writes use the new key; reads succeed with either key.
+4. After every replica is on the new key, remove
+   `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`.
+
+If a blob cannot be decrypted with the configured keys, that entry is treated
+as missing. The MCP client re-registers and the user signs in again.
 
 ## Local development
 
