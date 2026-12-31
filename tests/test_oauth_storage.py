@@ -1,5 +1,7 @@
 """Durable OAuth client_storage wiring, fallback, production guard, and simulated restart."""
 import asyncio
+import hashlib
+import json
 import os
 import secrets
 import subprocess
@@ -8,7 +10,8 @@ import time
 import unittest
 from contextlib import asynccontextmanager
 
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 from cryptography.fernet import Fernet
 from fastmcp.server.auth.oauth_proxy.models import (
     JTIMapping,
@@ -101,31 +104,52 @@ class FakeBlob:
 
 
 class SyncDownloader:
-    def __init__(self, data):
+    def __init__(self, data, etag):
         self._data = data
+        self.properties = type("BlobProperties", (), {"etag": etag})()
 
     def readall(self):
         return self._data
 
 
 class SyncFakeBlob(FakeBlob):
+    def __init__(self, blobs, etags, name, writable=True, after_download=None):
+        super().__init__(blobs, name, writable=writable)
+        self._etags = etags
+        self._after_download = after_download
+
+    def _check_etag(self, etag, match_condition):
+        if match_condition == MatchConditions.IfNotModified and etag is not None:
+            if self._etags.get(self._name) != etag:
+                raise ResourceModifiedError("etag mismatch")
+
     def download_blob(self):
         if self._name not in self._blobs:
             raise ResourceNotFoundError("missing blob")
-        return SyncDownloader(self._blobs[self._name])
+        self._etags.setdefault(self._name, "etag-0")
+        downloader = SyncDownloader(self._blobs[self._name], self._etags[self._name])
+        if self._after_download is not None:
+            self._after_download(self._name)
+        return downloader
 
-    def upload_blob(self, data, overwrite=True):
+    def upload_blob(self, data, overwrite=True, etag=None, match_condition=None):
         if not self._writable:
             err = ResourceNotFoundError("read only")
             err.status_code = 403
             raise err
+        if self._name not in self._blobs and overwrite and etag is not None:
+            raise ResourceNotFoundError("missing blob")
+        self._check_etag(etag, match_condition)
         payload = data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
         self._blobs[self._name] = bytes(payload)
+        self._etags[self._name] = f"etag-{len(self._etags)}-{time.time_ns()}"
 
-    def delete_blob(self):
+    def delete_blob(self, etag=None, match_condition=None):
         if self._name not in self._blobs:
             raise ResourceNotFoundError("missing blob")
+        self._check_etag(etag, match_condition)
         del self._blobs[self._name]
+        self._etags.pop(self._name, None)
 
 
 class FakeBlobName:
@@ -138,8 +162,10 @@ class FakeContainer:
 
     def __init__(self, writable=True):
         self.blobs = {}
+        self.etags = {}
         self.writable = writable
         self.missing = False
+        self.after_download = None
 
     async def get_container_properties(self):
         if self.missing:
@@ -162,7 +188,13 @@ class SyncFakeContainer(FakeContainer):
         return {"name": "oauth-state"}
 
     def get_blob_client(self, name):
-        return SyncFakeBlob(self.blobs, name, writable=self.writable)
+        return SyncFakeBlob(
+            self.blobs,
+            self.etags,
+            name,
+            writable=self.writable,
+            after_download=self.after_download,
+        )
 
     def list_blobs(self, name_starts_with=""):
         for name in list(self.blobs):
@@ -187,6 +219,23 @@ class LoopBoundContainer(FakeContainer):
     async def get_container_properties(self):
         self._check()
         return await super().get_container_properties()
+
+    def get_blob_client(self, name):
+        blob = super().get_blob_client(name)
+        original_download = blob.download_blob
+        original_upload = blob.upload_blob
+
+        async def download_blob():
+            self._check()
+            return await original_download()
+
+        async def upload_blob(data, overwrite=True):
+            self._check()
+            return await original_upload(data, overwrite=overwrite)
+
+        blob.download_blob = download_blob
+        blob.upload_blob = upload_blob
+        return blob
 
 
 class FakeVerifier:
@@ -665,6 +714,175 @@ class SimulatedRestartTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("different loop", str(cm.exception))
         # Startup cleanup uses the sync client and does not bind the async store.
         OAuthClientStorage.cleanup_expired(container_client=SyncFakeContainer())
+
+    def test_build_probe_does_not_bind_the_async_store(self):
+        sync = SyncFakeContainer()
+        loop_store = AzureBlobStore(container_client=LoopBoundContainer())
+        saved = {
+            k: os.environ.get(k)
+            for k in list(os.environ)
+            if k.startswith(("OAUTH_", "CONTAINER_APP"))
+        }
+        original = OAuthClientStorage.azure_blob_store
+        try:
+            for k in list(os.environ):
+                if k.startswith(("OAUTH_", "CONTAINER_APP")):
+                    os.environ.pop(k, None)
+            os.environ["OAUTH_STORAGE_ACCOUNT"] = "stjarvismcpoauth"
+            os.environ["OAUTH_STORAGE_ENCRYPTION_KEY"] = FERNET_KEY
+            OAuthClientStorage.azure_blob_store = staticmethod(
+                lambda account, container: loop_store
+            )
+            storage = OAuthClientStorage.build(probe=True, container_client=sync)
+        finally:
+            OAuthClientStorage.azure_blob_store = original
+            for k in list(os.environ):
+                if k.startswith(("OAUTH_", "CONTAINER_APP")):
+                    os.environ.pop(k, None)
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+        async def touch():
+            await storage.get("missing", collection="mcp-jti-mappings")
+
+        asyncio.run(touch())
+        with self.assertRaises(RuntimeError) as cm:
+            asyncio.run(touch())
+        self.assertIn("different loop", str(cm.exception))
+
+    async def test_reencrypt_skips_blob_encrypted_under_a_third_key(self):
+        third = Fernet.generate_key().decode("ascii")
+        container = FakeContainer()
+        store = AzureBlobStore(container_client=container)
+        await OAuthClientStorage.wrap(store, FERNET_KEY_OLD).put(
+            "client-1", {"client_name": "rotate-me"}, collection="mcp-oauth-proxy-clients"
+        )
+        await OAuthClientStorage.wrap(store, third).put(
+            "client-lost",
+            {"client_name": "third-key-secret-value"},
+            collection="mcp-oauth-proxy-clients",
+        )
+        sync = SyncFakeContainer()
+        sync.blobs = dict(container.blobs)
+        with self.assertLogs("friend_mcp.oauth_storage", level="WARNING") as logs:
+            rewritten = OAuthClientStorage.reencrypt(
+                FERNET_KEY, FERNET_KEY_OLD, container_client=sync
+            )
+        self.assertGreaterEqual(rewritten, 1)
+        joined = "\n".join(logs.output)
+        self.assertIn("skipped 1", joined)
+        self.assertNotIn("third-key-secret-value", joined)
+        self.assertNotIn("client-lost", joined)
+        container.blobs = dict(sync.blobs)
+        loaded = await OAuthClientStorage.wrap(
+            AzureBlobStore(container_client=container), FERNET_KEY
+        ).get("client-1", collection="mcp-oauth-proxy-clients")
+        self.assertEqual(loaded["client_name"], "rotate-me")
+        lost = await OAuthClientStorage.wrap(
+            AzureBlobStore(container_client=container), FERNET_KEY, FERNET_KEY_OLD
+        ).get("client-lost", collection="mcp-oauth-proxy-clients")
+        self.assertIsNone(lost)
+
+    def test_probe_does_not_rewrite_canary_and_reencrypt_rewrites_it_last(self):
+        container = SyncFakeContainer()
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth", "oauth-state", FERNET_KEY_OLD, container_client=container
+        )
+        before = container.blobs["_meta/encryption-canary.json"]
+        OAuthClientStorage.probe(
+            "stjarvismcpoauth",
+            "oauth-state",
+            FERNET_KEY,
+            FERNET_KEY_OLD,
+            container_client=container,
+        )
+        self.assertEqual(container.blobs["_meta/encryption-canary.json"], before)
+        OAuthClientStorage._decrypt_canary(
+            OAuthClientStorage.fernet_bundle(FERNET_KEY_OLD), before
+        )
+        OAuthClientStorage.reencrypt(FERNET_KEY, FERNET_KEY_OLD, container_client=container)
+        after = container.blobs["_meta/encryption-canary.json"]
+        self.assertNotEqual(after, before)
+        OAuthClientStorage._decrypt_canary(OAuthClientStorage.fernet_bundle(FERNET_KEY), after)
+        with self.assertRaises(Exception):
+            OAuthClientStorage._decrypt_canary(
+                OAuthClientStorage.fernet_bundle(FERNET_KEY_OLD), after
+            )
+
+    def test_reencrypt_skips_blob_deleted_between_list_and_download(self):
+        container = SyncFakeContainer()
+        store_name = "mcp-oauth-proxy-clients/client-1.json"
+        container.blobs[store_name] = b'{"value":{}}'
+        original_list = container.list_blobs
+
+        def list_then_delete(name_starts_with=""):
+            names = list(original_list(name_starts_with))
+            container.blobs.pop(store_name, None)
+            return names
+
+        container.list_blobs = list_then_delete
+        rewritten = OAuthClientStorage.reencrypt(
+            FERNET_KEY, FERNET_KEY_OLD, container_client=container
+        )
+        self.assertEqual(rewritten, 0)
+        self.assertNotIn(store_name, container.blobs)
+
+    def test_reencrypt_skips_blob_changed_after_download(self):
+        container = FakeContainer()
+        store = AzureBlobStore(container_client=container)
+
+        async def seed():
+            await OAuthClientStorage.wrap(store, FERNET_KEY_OLD).put(
+                "client-1", {"client_name": "original"}, collection="mcp-oauth-proxy-clients"
+            )
+
+        asyncio.run(seed())
+        sync = SyncFakeContainer()
+        sync.blobs = dict(container.blobs)
+        target = next(name for name in sync.blobs if name.endswith("client-1.json") or "client-1" in name)
+
+        def bump(name):
+            if name == target:
+                sync.blobs[name] = b'{"value":{"client_name":"updated-by-old-revision"}}'
+                sync.etags[name] = "etag-changed"
+
+        sync.after_download = bump
+        OAuthClientStorage.reencrypt(FERNET_KEY, FERNET_KEY_OLD, container_client=sync)
+        self.assertEqual(
+            sync.blobs[target], b'{"value":{"client_name":"updated-by-old-revision"}}'
+        )
+
+    def test_cleanup_skips_missing_and_corrupt_blobs(self):
+        container = SyncFakeContainer()
+        container.blobs["mcp-authorization-codes/corrupt.json"] = b"not-json"
+        container.blobs["mcp-authorization-codes/gone.json"] = json.dumps(
+            {"value": {}, "expires_at": 0}
+        ).encode("utf-8")
+        original_list = container.list_blobs
+
+        def list_then_delete(name_starts_with=""):
+            names = list(original_list(name_starts_with))
+            container.blobs.pop("mcp-authorization-codes/gone.json", None)
+            return names
+
+        container.list_blobs = list_then_delete
+        removed = OAuthClientStorage.cleanup_expired(container_client=container)
+        self.assertEqual(removed, 0)
+        self.assertIn("mcp-authorization-codes/corrupt.json", container.blobs)
+
+    async def test_held_refresh_lock_is_not_evicted(self):
+        provider = provider_with_storage(MemoryStore())
+        held = await provider._lock_for_refresh("held-token")
+        await held.acquire()
+        try:
+            for i in range(300):
+                await provider._lock_for_refresh(f"other-{i}")
+            held_hash = hashlib.sha256(b"held-token").hexdigest()
+            self.assertIn(held_hash, provider._refresh_exchange_locks)
+            self.assertIs(provider._refresh_exchange_locks[held_hash], held)
+        finally:
+            held.release()
 
 
 if __name__ == "__main__":

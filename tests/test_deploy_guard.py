@@ -37,8 +37,7 @@ for i, arg in enumerate(args):
 if "--password" in args:
     pidx = args.index("--password")
     if pidx + 1 < len(args):
-        args = list(args)
-        args[pidx + 1] = "<redacted>"
+        redacted[pidx + 1] = "<redacted>"
 # Redact any name=value that looks like a secret assignment after --secrets
 if "--secrets" in args:
     idx = args.index("--secrets")
@@ -105,6 +104,7 @@ class DeployGuardTests(unittest.TestCase):
             env["AZ_LOG"] = log
             if app_exists:
                 env["AZ_APP_EXISTS"] = "1"
+            env.setdefault("IMAGE_TAG", "testdeploytag")
             env.update(extra)
             r = subprocess.run(
                 ["bash", os.path.join(REPO, "deploy.sh")],
@@ -174,13 +174,17 @@ class DeployGuardTests(unittest.TestCase):
         self.assertGreater(update_idxs[0], secret_idx)
         self.assertIn("--set-env-vars", auth_update)
         self.assertIn("--image", auth_update)
-        self.assertIn("--revision-suffix", auth_update)
+        self.assertIn("--revision-suffix r", auth_update)
+        registry = next(c for c in calls if c.startswith("containerapp registry set"))
+        self.assertIn("--password <redacted>", registry)
+        self.assertNotIn("fake-acr-password", registry)
         self.assertIn("--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS", auth_update)
         self.assertNotIn("--replace-env-vars", auth_update)
         self.assertNotIn("--secrets", auth_update)
         self.assertIn("oauth-enc-key=<redacted>", calls[secret_idx])
         self.assertIn("auth-client-secret=<redacted>", calls[secret_idx])
-        self.assertTrue(any(c.startswith("containerapp secret remove") for c in calls))
+        remove_idx = next(i for i, c in enumerate(calls) if c.startswith("containerapp secret remove"))
+        self.assertGreater(remove_idx, update_idxs[0])
         self.assertTrue(any("acrjarvismcp.azurecr.io/" in c and ":latest" not in c for c in calls))
 
     def test_rerun_existing_app_updates_image_and_preserves_merge_semantics(self):
@@ -205,6 +209,24 @@ class DeployGuardTests(unittest.TestCase):
         update = next(c for c in calls if c.startswith("containerapp update"))
         self.assertIn("OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS=secretref:oauth-enc-prev", update)
         self.assertNotIn("--remove-env-vars", update)
+
+    def test_dirty_tree_refuses_build(self):
+        dirty = os.path.join(REPO, ".dirty-deploy-test")
+        with open(dirty, "w") as f:
+            f.write("dirty\n")
+        try:
+            r, calls = self.run_deploy({"IMAGE_TAG": ""})
+        finally:
+            os.remove(dirty)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("dirty working tree", r.stderr)
+
+    def test_image_tag_skips_build(self):
+        r, calls = self.run_deploy({"IMAGE_TAG": "rollbacktag"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(any(c.startswith("acr build") for c in calls))
+        self.assertTrue(any("rollbacktag" in c for c in calls))
 
 
 if __name__ == "__main__":

@@ -31,10 +31,20 @@ OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY:-}"
 OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS:-}"
 # --------------------
 
-TAG="$(git rev-parse --short=12 HEAD)"
+# Rollback: set IMAGE_TAG to an image already in the registry. That skips the build.
+if [ -n "${IMAGE_TAG:-}" ]; then
+  TAG="$IMAGE_TAG"
+else
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "refusing to build from a dirty working tree; commit or set IMAGE_TAG to redeploy an existing image." >&2
+    exit 1
+  fi
+  TAG="$(git rev-parse --short=12 HEAD)"
+fi
 IMAGE="$ACR.azurecr.io/$APP:$TAG"
 # Unique suffix so a secret-only change still creates a new revision.
-REVISION_SUFFIX="${TAG}-$(date +%s)"
+# The leading letter keeps the suffix valid when the git SHA starts with a digit.
+REVISION_SUFFIX="r${TAG}-$(date +%s)"
 
 # Fail CLOSED on half-set sign-in, before touching Azure. With an empty client secret the server's
 # OAuth signing key would be derived from an empty string.
@@ -62,7 +72,9 @@ az group create -n "$RG" -l "$LOCATION" -o none
 if ! az acr show -n "$ACR" -g "$RG" -o none 2>/dev/null; then
   az acr create -n "$ACR" -g "$RG" --sku Basic --admin-enabled true -o none
 fi
-az acr build -r "$ACR" -t "$APP:$TAG" .
+if [ -z "${IMAGE_TAG:-}" ]; then
+  az acr build -r "$ACR" -t "$APP:$TAG" .
+fi
 
 az containerapp env create -n "$ENVN" -g "$RG" -l "$LOCATION" -o none 2>/dev/null || true
 
@@ -112,10 +124,6 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
     SECRET_ARGS+=(oauth-enc-prev="$OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS")
   fi
   az containerapp secret set -n "$APP" -g "$RG" --secrets "${SECRET_ARGS[@]}" -o none
-  if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
-    az containerapp secret remove -n "$APP" -g "$RG" \
-      --secret-names oauth-enc-prev -o none 2>/dev/null || true
-  fi
 
   ENV_ARGS=(
     AUTH_CLIENT_ID="$AUTH_CLIENT_ID"
@@ -139,6 +147,10 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
     UPDATE_ARGS+=(--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS)
   fi
   az containerapp update -n "$APP" -g "$RG" "${UPDATE_ARGS[@]}" -o none
+  if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS//[[:space:]]/}" ]; then
+    az containerapp secret remove -n "$APP" -g "$RG" \
+      --secret-names oauth-enc-prev -o none
+  fi
   echo "auth enabled; connect from Claude at https://$FQDN/mcp"
 else
   az containerapp update -n "$APP" -g "$RG" \

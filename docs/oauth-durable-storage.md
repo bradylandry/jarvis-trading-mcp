@@ -45,9 +45,12 @@ client is created later on the server event loop:
 1. Confirm the container exists.
 2. Write, read back, and delete a probe blob (fails a read-only role).
 3. Decrypt a persistent canary blob, creating it if absent (fails a wrong key).
+   The probe verifies the canary and does not rewrite it.
 4. Delete expired blobs in every collection except client registrations.
-5. If `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is set, re-encrypt every entry
-   under the current key.
+   A blob deleted by the serving revision, or one corrupt blob, is skipped.
+5. If `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` is set, re-encrypt every
+   readable entry under the current key with a conditional ETag upload, then
+   rewrite the canary last. Undecryptable blobs are skipped and counted.
 
 Do not put a lifecycle rule on the whole container. That would delete live
 client registrations. Expiry is stored on each blob and enforced on read and
@@ -130,14 +133,24 @@ RBAC assignments can take several minutes to apply.
 1. Generate a new Fernet key.
 2. Set `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to the current key and
    `OAUTH_STORAGE_ENCRYPTION_KEY` to the new key.
-3. Redeploy with both values set. Startup re-encrypts every blob under the
-   new key. Reads still succeed with either key until that pass finishes.
-4. After the new revision is healthy, rerun `deploy.sh` without
-   `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. The script removes the previous
-   env var and secret.
+3. Redeploy with both values set. Startup verifies the canary, re-encrypts
+   every readable blob under the new key, then rewrites the canary last.
+   Undecryptable blobs are skipped and counted in the log. Reads still
+   succeed with either key until that pass finishes.
+4. Wait until the old revision is gone, then restart the new revision once
+   more so a final re-encrypt pass catches writes the old revision made
+   under the old key.
+5. Rerun `deploy.sh` without `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS`. The
+   script removes the previous env var, then removes the secret after the
+   update.
 
-Removing `_PREVIOUS` before the re-encrypt pass finishes makes unread
-registrations and idle tokens undecryptable. Those clients must sign in again.
+Removing `_PREVIOUS` before that restart and re-encrypt pass finishes makes
+unread registrations and idle tokens undecryptable. Those clients must sign
+in again.
+
+To roll back to an image that is already in the registry, set `IMAGE_TAG` to
+that tag. `deploy.sh` then skips the build. A normal build refuses a dirty
+working tree.
 
 ## Canary recovery and rollback
 
@@ -154,11 +167,12 @@ users must sign in again.
 put the old key back in `_PREVIOUS` and redeploy, or delete the canary and
 accept a forced sign-in. Deleting the canary does not re-encrypt old blobs.
 
-**Rollback after rotation.** Redeploy the previous image with the old key as
+**Rollback after rotation.** Set `IMAGE_TAG` to the previous image tag so
+`deploy.sh` redeploys that image without rebuilding. Use the old key as
 `OAUTH_STORAGE_ENCRYPTION_KEY` and the newer key as `_PREVIOUS`, so the
-canary and re-encrypted blobs still decrypt. Then re-encrypt back onto the
-old key before removing `_PREVIOUS`. Rolling back to the old key alone fails
-the canary check.
+canary and re-encrypted blobs still decrypt. Restart after the newer
+revision is gone, then remove `_PREVIOUS`. Rolling back to the old key
+alone fails the canary check.
 
 ## Local development
 
