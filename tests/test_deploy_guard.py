@@ -459,6 +459,7 @@ class DeployGuardTests(unittest.TestCase):
             "doubled paste": padded + padded,
             "non-canonical last character": body[:-1] + bad_last + "=",
             "interior whitespace": padded[:10] + " " + padded[10:],
+            "non-ascii letter": padded[:5] + "é" + padded[6:],
             "generated padded": generated,
             "generated unpadded": generated.rstrip("="),
         }
@@ -480,6 +481,22 @@ class DeployGuardTests(unittest.TestCase):
         secret = next(c for c in calls if c.startswith("containerapp secret set"))
         self.assertIn(AUTH_SECRET + "=<redacted>", secret)
         self.assertNotIn(fingerprint("  " + SECRET + "  "), secret)
+
+    def test_missing_python3_stops_before_az(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.symlink("/bin/bash", os.path.join(d, "bash"))
+            os.symlink("/bin/date", os.path.join(d, "date"))
+            az = os.path.join(d, "az")
+            with open(az, "w") as f:
+                f.write("#!/bin/bash\n")
+                f.write('echo "$*" >> "$AZ_LOG"\n')
+            os.chmod(az, os.stat(az).st_mode | stat.S_IEXEC)
+            r, calls = self.run_deploy({**AUTH_STORAGE, "PATH": d})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("python3 is required to read revision JSON", r.stderr)
+        self.assertNotIn("not a valid Fernet key", r.stderr)
+        self.assertNotIn("could not read the OAuth key secret", r.stderr)
 
     def test_invalid_fernet_key_stops_before_az(self):
         r, calls = self.run_deploy(

@@ -79,10 +79,18 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY#"${OAUTH_STORAGE_ENCRYPTION_KEY%%[![:space:]]*}"}"
   OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY%"${OAUTH_STORAGE_ENCRYPTION_KEY##*[![:space:]]}"}"
   # Same rule as friend_mcp.oauth_storage.validate_fernet_key. Independent of
-  # the cryptography version on the deploy machine.
+  # the cryptography version on the deploy machine. LC_ALL=C keeps [A-Za-z]
+  # from matching accented letters in a UTF-8 locale.
   FERNET_KEY_RE='^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]=?$'
-  if [[ ! "$OAUTH_STORAGE_ENCRYPTION_KEY" =~ $FERNET_KEY_RE ]]; then
+  if ! (
+    LC_ALL=C
+    [[ "$OAUTH_STORAGE_ENCRYPTION_KEY" =~ $FERNET_KEY_RE ]]
+  ); then
     echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ENCRYPTION_KEY is not a valid Fernet key." >&2
+    exit 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required to read revision JSON" >&2
     exit 1
   fi
 fi
