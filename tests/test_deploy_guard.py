@@ -534,7 +534,7 @@ class DeployGuardTests(unittest.TestCase):
         failed = text.split("**Failed rotation revision.**", 1)[1].split("**Rollback", 1)[0]
         self.assertIn("deactivate", failed)
         self.assertIn(
-            "Before any rollback, roll B forward with ROTATE_OAUTH_KEY=1 until B is serving.",
+            "Before any rollback, roll the new key (B) forward with `ROTATE_OAUTH_KEY=1`",
             failed,
         )
         self.assertNotIn("already rewrote", failed)
