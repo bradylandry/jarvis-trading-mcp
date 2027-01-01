@@ -447,11 +447,18 @@ class OAuthClientStorage:
             credential=DefaultAzureCredential(),
         )
 
+    # Canonical urlsafe Fernet key: 32 bytes, optional padding, last data
+    # character limited to the bits a 32-byte payload can encode.
+    FERNET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]=?$")
+
     @staticmethod
     def validate_fernet_key(encryption_key: str, env_name: str) -> None:
-        """Refuse a key Fernet cannot load. Does not include the key in the error."""
+        """Refuse a key that is not a canonical Fernet key. Does not include the key in the error."""
+        key = encryption_key.strip()
+        if OAuthClientStorage.FERNET_KEY_RE.fullmatch(key) is None:
+            raise SystemExit(f"refusing to start: {env_name} is not a valid Fernet key")
         try:
-            Fernet(encryption_key.encode("ascii"))
+            Fernet(key.encode("ascii"))
         except (ValueError, TypeError):
             raise SystemExit(f"refusing to start: {env_name} is not a valid Fernet key") from None
 

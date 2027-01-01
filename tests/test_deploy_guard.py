@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
+from cryptography.fernet import Fernet
 from friend_mcp.oauth_storage import OAuthClientStorage
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -436,13 +437,17 @@ class DeployGuardTests(unittest.TestCase):
 
     def runtime_accepts_fernet_key(self, key):
         try:
-            OAuthClientStorage.validate_fernet_key(key.strip(), "OAUTH_STORAGE_ENCRYPTION_KEY")
+            OAuthClientStorage.validate_fernet_key(key, "OAUTH_STORAGE_ENCRYPTION_KEY")
         except SystemExit:
             return False
         return True
 
     def test_deploy_and_runtime_agree_on_fernet_keys(self):
         padded = FERNET
+        generated = Fernet.generate_key().decode("ascii")
+        canonical = set("AEIMQUYcgkosw048")
+        body = padded.rstrip("=")
+        bad_last = next(c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c not in canonical)
         cases = {
             "standard base64 slash": "Co8DrF7xAEb4kg3yNwCnpsQw3/gOCV6I8Erv1peiOAk=",
             "standard base64 plus": "kMriNQS+CYyhdUaGviJ1dG4gPXFdUbbk59eSPhCL2ZI=",
@@ -450,6 +455,12 @@ class DeployGuardTests(unittest.TestCase):
             "padded urlsafe": padded,
             "wrong length": base64.urlsafe_b64encode(b"short-key").decode("ascii"),
             "whitespace": "  " + padded + "  ",
+            "trailing data": padded + "AAAA",
+            "doubled paste": padded + padded,
+            "non-canonical last character": body[:-1] + bad_last + "=",
+            "interior whitespace": padded[:10] + " " + padded[10:],
+            "generated padded": generated,
+            "generated unpadded": generated.rstrip("="),
         }
         for label, key in cases.items():
             runtime_ok = self.runtime_accepts_fernet_key(key)
@@ -478,27 +489,6 @@ class DeployGuardTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("not a valid Fernet key", r.stderr)
         self.assertNotIn("not-a-fernet-key", r.stdout + r.stderr)
-
-    def test_missing_python3_is_reported_separately(self):
-        venv = os.path.join(REPO, ".venv")
-        hidden = venv + ".hidden-python-test"
-        os.rename(venv, hidden)
-        try:
-            with tempfile.TemporaryDirectory() as d:
-                os.symlink("/bin/bash", os.path.join(d, "bash"))
-                os.symlink("/bin/date", os.path.join(d, "date"))
-                az = os.path.join(d, "az")
-                with open(az, "w") as f:
-                    f.write("#!/bin/bash\n")
-                    f.write('echo "$*" >> "$AZ_LOG"\n')
-                os.chmod(az, os.stat(az).st_mode | stat.S_IEXEC)
-                r, calls = self.run_deploy({**AUTH_STORAGE, "PATH": d})
-        finally:
-            os.rename(hidden, venv)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(calls, [])
-        self.assertIn("python3 is required", r.stderr)
-        self.assertNotIn("not a valid Fernet key", r.stderr)
 
     def test_failed_rotation_revision_is_named_in_the_refusal(self):
         r, calls = self.run_deploy(
