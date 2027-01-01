@@ -89,21 +89,38 @@ old key secrets. Do not pass `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to
 `deploy.sh`.
 
 Each deploy names the Fernet key secret
-`oauth-enc-key-<first 12 hex of sha256(key)>` and the client secret
-`auth-client-secret-<first 12 hex of sha256(secret)>`. If that name already
-exists, `deploy.sh` reuses it and does not overwrite it. A changed client
-secret gets a new name. The new revision points at those fingerprint names.
+`oauth-<first 12 hex of sha256(key)>` and the client secret
+`auth-<first 12 hex of sha256(secret)>`. If that name already exists,
+`deploy.sh` reuses it and does not overwrite it. A changed client secret
+gets a new name. The new revision points at those fingerprint names.
+
+Azure CLI documents that a Container Apps secret key cannot be longer than
+20 characters:
+https://learn.microsoft.com/en-us/cli/azure/containerapp/secret
+Microsoft also documents that Container Apps secret names use lowercase
+letters, numbers, and hyphens only:
+https://learn.microsoft.com/en-us/azure/container-apps/functions-secrets-app-level
+`oauth-<12 hex>` is 18 characters and `auth-<12 hex>` is 17.
 
 Remove an unused fingerprint secret only with:
 
 ```bash
-scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<12 hex>
-scripts/cleanup-oauth-key-secret.sh auth-client-secret-<12 hex>
+scripts/cleanup-oauth-key-secret.sh oauth-<12 hex>
+scripts/cleanup-oauth-key-secret.sh auth-<12 hex>
 ```
 
 That script accepts only those name patterns and refuses to remove a secret
 while any revision, active or inactive, still references it. A failed
 revision read stops with a one-line error and does not remove the secret.
+
+Azure Container Apps keeps inactive revisions, 100 by default:
+https://learn.microsoft.com/en-us/azure/container-apps/revisions
+Cleanup checks every retained revision, so it can refuse for many deploys
+after a rotation while an inactive revision still references the old
+secret. When rotating after a leak, deactivate any remaining revision that
+still references the leaked key, then wait until Azure purges that inactive
+revision or lower `--max-inactive-revisions` so older revisions are purged
+sooner. Rerun cleanup only after no retained revision references the secret.
 
 ## One-time Azure setup
 
@@ -162,11 +179,12 @@ RBAC assignments can take several minutes to apply.
    succeed with either key until that pass finishes.
 4. While the old revision is still serving, it has only the old key.
    Entries already rewritten under the new key look missing to that
-   revision, so some requests can fail during the overlap. The old revision
-   can still restart, because its fingerprint secret was not overwritten.
-   Confirm the old revision is inactive, then restart the new revision so a
-   final re-encrypt pass catches writes the old revision made under the old
-   key:
+   revision, so some requests can fail during the overlap. Keeping the old
+   fingerprint secret is necessary, but it is not enough: once the canary
+   is rewritten under the new key, the old revision cannot restart, because
+   `probe()` must decrypt the canary. Confirm the old revision is inactive,
+   then restart the new revision so a final re-encrypt pass catches writes
+   the old revision made under the old key:
 
 ```bash
 az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp --all \
@@ -234,9 +252,27 @@ still read blobs written under the old key. Then follow rotation steps 4 and
 5. Or delete the canary and accept a forced sign-in. Deleting the canary
 does not re-encrypt old blobs.
 
-**Rollback after rotation.** If more than one active revision still
-references a different key secret, deactivate the extra revision first;
-`ROTATE_OAUTH_KEY=1` is refused while two key secrets are active:
+**Failed rotation revision.** A rotation revision that never becomes ready
+stays active and blocks every later deploy, because active revisions then
+reference more than one key secret. Deactivate that revision:
+
+```bash
+az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --query "[?properties.active].name" -o tsv
+az containerapp revision deactivate -n jarvis-trading-mcp -g rg-jarvis-mcp \
+  --revision "<failed-rotation-revision>"
+```
+
+If that revision already rewrote blobs or the canary under key B, do not
+roll back to key A yet. Deploy B with `ROTATE_OAUTH_KEY=1` until B is
+serving, then roll back. A rollback while A is still serving sets
+`_PREVIOUS` from A's key, so the rollback revision cannot read blobs that
+B already wrote under key B.
+
+**Rollback after rotation.** Roll back only after the newer key's revision
+is serving. If more than one active revision still references a different
+key secret, deactivate the extra revision first; `ROTATE_OAUTH_KEY=1` is
+refused while two key secrets are active:
 
 ```bash
 az containerapp revision list -n jarvis-trading-mcp -g rg-jarvis-mcp \
@@ -247,9 +283,10 @@ az containerapp revision deactivate -n jarvis-trading-mcp -g rg-jarvis-mcp \
 
 Set `IMAGE_TAG` to the previous image tag so `deploy.sh` redeploys that image
 without rebuilding. Set `OAUTH_STORAGE_ENCRYPTION_KEY` to the old key and
-`ROTATE_OAUTH_KEY=1`, so the rollback revision can still read blobs written
-under the newer key. Restart after the newer revision is gone, then rerun
-without `ROTATE_OAUTH_KEY`. Rolling back to the old key without
+`ROTATE_OAUTH_KEY=1`. After the newer revision is serving, deploy reads that
+revision's key as `_PREVIOUS`, so the rollback revision can still read blobs
+written under the newer key. Restart after the newer revision is gone, then
+rerun without `ROTATE_OAUTH_KEY`. Rolling back to the old key without
 `ROTATE_OAUTH_KEY=1` is refused, and that revision would fail the canary
 check.
 

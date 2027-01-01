@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Remove one fingerprint secret after no revision, active or inactive, references it.
-# Usage: scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<12 hex>
-#        scripts/cleanup-oauth-key-secret.sh auth-client-secret-<12 hex>
+# Usage: scripts/cleanup-oauth-key-secret.sh oauth-<12 hex>
+#        scripts/cleanup-oauth-key-secret.sh auth-<12 hex>
 set -euo pipefail
 
 SECRET_NAME="${1:-}"
@@ -10,12 +10,12 @@ APP="${APP:-jarvis-trading-mcp}"
 SUBSCRIPTION="${SUBSCRIPTION:-Azure subscription 1 - gmail}"
 
 if [ -z "$SECRET_NAME" ]; then
-  echo "usage: $0 oauth-enc-key-<12 hex>|auth-client-secret-<12 hex>" >&2
+  echo "usage: $0 oauth-<12 hex>|auth-<12 hex>" >&2
   exit 1
 fi
-if ! [[ "$SECRET_NAME" =~ ^oauth-enc-key-[0-9a-f]{12}$ ]] \
-  && ! [[ "$SECRET_NAME" =~ ^auth-client-secret-[0-9a-f]{12}$ ]]; then
-  echo "refusing to remove $SECRET_NAME: name must be oauth-enc-key-<12 hex> or auth-client-secret-<12 hex>." >&2
+if ! [[ "$SECRET_NAME" =~ ^oauth-[0-9a-f]{12}$ ]] \
+  && ! [[ "$SECRET_NAME" =~ ^auth-[0-9a-f]{12}$ ]]; then
+  echo "refusing to remove $SECRET_NAME: name must be oauth-<12 hex> or auth-<12 hex>." >&2
   exit 1
 fi
 
@@ -25,7 +25,7 @@ REVISIONS="$(az containerapp revision list -n "$APP" -g "$RG" --all \
   --query "[].name" -o tsv)"
 while IFS= read -r rev; do
   [ -z "$rev" ] && continue
-  if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json)"; then
+  if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json 2>/dev/null)"; then
     echo "refusing to remove $SECRET_NAME: could not read revision $rev." >&2
     exit 1
   fi

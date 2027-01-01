@@ -74,6 +74,20 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
     echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ENCRYPTION_KEY is empty; set the Fernet key." >&2
     exit 1
   fi
+  OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY#"${OAUTH_STORAGE_ENCRYPTION_KEY%%[![:space:]]*}"}"
+  OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY%"${OAUTH_STORAGE_ENCRYPTION_KEY##*[![:space:]]}"}"
+  if ! FERNET_KEY="$OAUTH_STORAGE_ENCRYPTION_KEY" python3 -c '
+import base64, os, sys
+key = os.environ.get("FERNET_KEY", "")
+try:
+    raw = base64.urlsafe_b64decode(key.encode("ascii"))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if len(raw) == 32 else 1)
+'; then
+    echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ENCRYPTION_KEY is not a valid Fernet key." >&2
+    exit 1
+  fi
 fi
 
 az account set --subscription "$SUBSCRIPTION"
@@ -130,8 +144,10 @@ az containerapp registry set -n "$APP" -g "$RG" \
 if [ -n "$AUTH_CLIENT_ID" ]; then
   KEY_FP="$(printf '%s' "$OAUTH_STORAGE_ENCRYPTION_KEY" | sha256sum | cut -c1-12)"
   AUTH_FP="$(printf '%s' "$AUTH_CLIENT_SECRET" | sha256sum | cut -c1-12)"
-  KEY_SECRET="oauth-enc-key-${KEY_FP}"
-  AUTH_SECRET="auth-client-secret-${AUTH_FP}"
+  # Azure CLI documents Container Apps secret names as at most 20 characters.
+  # oauth-<12 hex> is 18; auth-<12 hex> is 17.
+  KEY_SECRET="oauth-${KEY_FP}"
+  AUTH_SECRET="auth-${AUTH_FP}"
 
   LIVE_REV="$(az containerapp show -n "$APP" -g "$RG" \
     --query properties.latestReadyRevisionName -o tsv)"
@@ -143,26 +159,41 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
 
   KEY_SECRETS=""
   LIVE_KEY_SECRET=""
+  LIVE_PREV_SECRET=""
+  REV_KEYS=""
   ACTIVE_REVISIONS="$(az containerapp revision list -n "$APP" -g "$RG" \
     --query "[?properties.active].name" -o tsv)"
   while IFS= read -r rev; do
     [ -z "$rev" ] && continue
-    if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json)"; then
+    if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json 2>/dev/null)"; then
       echo "refusing to deploy: could not read revision $rev." >&2
       exit 1
     fi
-    if ! KEY_REF="$(printf '%s' "$REV_JSON" | python3 -c '
+    if ! REV_REFS="$(printf '%s' "$REV_JSON" | python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
 envs = (((doc.get("properties") or {}).get("template") or {}).get("containers") or [{}])[0].get("env") or []
+key = ""
+prev = ""
 for item in envs:
     if item.get("name") == "OAUTH_STORAGE_ENCRYPTION_KEY" and item.get("secretRef"):
-        print(item["secretRef"])
+        key = item["secretRef"]
+    if item.get("name") == "OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS" and item.get("secretRef"):
+        prev = item["secretRef"]
+print(key)
+print(prev)
 ' 2>/dev/null)"; then
       echo "refusing to deploy: could not read the OAuth key secret for revision $rev." >&2
       exit 1
     fi
+    KEY_REF="$(printf '%s\n' "$REV_REFS" | sed -n '1p')"
+    PREV_REF="$(printf '%s\n' "$REV_REFS" | sed -n '2p')"
     if [ -n "$KEY_REF" ]; then
+      if [ -z "$REV_KEYS" ]; then
+        REV_KEYS="${rev} ${KEY_REF}"
+      else
+        REV_KEYS="${REV_KEYS}"$'\n'"${rev} ${KEY_REF}"
+      fi
       if [ -z "$KEY_SECRETS" ]; then
         KEY_SECRETS="$KEY_REF"
       elif ! printf '%s\n' "$KEY_SECRETS" | grep -qx "$KEY_REF"; then
@@ -170,31 +201,50 @@ for item in envs:
       fi
       if [ "$rev" = "$LIVE_REV" ]; then
         LIVE_KEY_SECRET="$KEY_REF"
+        LIVE_PREV_SECRET="$PREV_REF"
       fi
     fi
   done <<< "$ACTIVE_REVISIONS"
 
+  offending_revisions() {
+    local want="$1"
+    local names=""
+    local rev key_ref
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      rev="${line%% *}"
+      key_ref="${line#* }"
+      if [ -n "$want" ] && [ "$key_ref" = "$want" ]; then
+        continue
+      fi
+      if [ -z "$names" ]; then
+        names="$rev"
+      else
+        names="${names}, ${rev}"
+      fi
+    done <<< "$REV_KEYS"
+    printf '%s' "$names"
+  }
+
   if [ "$ROTATE_OAUTH_KEY" = "1" ]; then
     KEY_COUNT="$(printf '%s\n' "$KEY_SECRETS" | sed '/^$/d' | wc -l)"
     if [ "$KEY_COUNT" -gt 1 ]; then
-      echo "refusing to rotate: active revisions reference more than one OAuth key secret; finish or roll back the earlier rotation first." >&2
+      echo "refusing to rotate: active revisions reference more than one OAuth key secret ($(offending_revisions "")); finish or roll back the earlier rotation first. If a rotation revision failed, deactivate it." >&2
       exit 1
     fi
     if [ -z "$LIVE_KEY_SECRET" ]; then
-      echo "refusing to rotate: the revision serving traffic has no OAuth key secret." >&2
+      echo "refusing to rotate: revision ${LIVE_REV:-unknown} serving traffic has no OAuth key secret." >&2
       exit 1
     fi
   elif [ -n "$LIVE_KEY_SECRET" ] && [ "$LIVE_KEY_SECRET" != "$KEY_SECRET" ]; then
-    echo "refusing to deploy: the OAuth key changed; set ROTATE_OAUTH_KEY=1 so the new revision can still read the previous key." >&2
+    echo "refusing to deploy: the OAuth key changed on revision ${LIVE_REV}; set ROTATE_OAUTH_KEY=1 so the new revision can still read the previous key." >&2
     exit 1
   elif [ "$ROTATE_OAUTH_KEY" != "1" ]; then
-    while IFS= read -r key_ref; do
-      [ -z "$key_ref" ] && continue
-      if [ "$key_ref" != "$KEY_SECRET" ]; then
-        echo "refusing to finish rotation: another active revision still references a different OAuth key secret; finish the overlap first." >&2
-        exit 1
-      fi
-    done <<< "$KEY_SECRETS"
+    OFFENDING="$(offending_revisions "$KEY_SECRET")"
+    if [ -n "$OFFENDING" ]; then
+      echo "refusing to finish rotation: revision ${OFFENDING} still references a different OAuth key secret; finish the overlap first. If that revision failed, deactivate it." >&2
+      exit 1
+    fi
   fi
 
   EXISTING_SECRETS="$(az containerapp secret list -n "$APP" -g "$RG" --query "[].name" -o tsv)"
@@ -220,14 +270,20 @@ for item in envs:
     OAUTH_STORAGE_ENCRYPTION_KEY="secretref:$KEY_SECRET"
   )
   if [ "$ROTATE_OAUTH_KEY" = "1" ]; then
-    ENV_ARGS+=(OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="secretref:$LIVE_KEY_SECRET")
+    # A rerun with the same current key must keep the live previous reference.
+    # Resetting it to the serving revision's current key would drop key A.
+    if [ "$KEY_SECRET" = "$LIVE_KEY_SECRET" ] && [ -n "$LIVE_PREV_SECRET" ]; then
+      ENV_ARGS+=(OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="secretref:$LIVE_PREV_SECRET")
+    elif [ "$KEY_SECRET" != "$LIVE_KEY_SECRET" ]; then
+      ENV_ARGS+=(OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS="secretref:$LIVE_KEY_SECRET")
+    fi
   fi
   UPDATE_ARGS=(
     --image "$IMAGE"
     --revision-suffix "$REVISION_SUFFIX"
     --set-env-vars "${ENV_ARGS[@]}"
   )
-  if [ "$ROTATE_OAUTH_KEY" != "1" ]; then
+  if [ "$ROTATE_OAUTH_KEY" != "1" ] || { [ "$KEY_SECRET" = "$LIVE_KEY_SECRET" ] && [ -z "$LIVE_PREV_SECRET" ]; }; then
     UPDATE_ARGS+=(--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS)
   fi
   az containerapp update -n "$APP" -g "$RG" "${UPDATE_ARGS[@]}" -o none
