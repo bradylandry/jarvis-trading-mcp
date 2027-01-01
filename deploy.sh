@@ -62,6 +62,8 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
     echo "AUTH_CLIENT_ID is set but AUTH_CLIENT_SECRET is empty; set both (or neither for the first deploy)." >&2
     exit 1
   fi
+  AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET#"${AUTH_CLIENT_SECRET%%[![:space:]]*}"}"
+  AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET%"${AUTH_CLIENT_SECRET##*[![:space:]]}"}"
   if [ -z "${AUTH_TENANT_ID//[[:space:]]/}" ]; then
     echo "AUTH_CLIENT_ID is set but AUTH_TENANT_ID is empty; set it to the landrycmd tenant id." >&2
     exit 1
@@ -76,18 +78,44 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   fi
   OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY#"${OAUTH_STORAGE_ENCRYPTION_KEY%%[![:space:]]*}"}"
   OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY%"${OAUTH_STORAGE_ENCRYPTION_KEY##*[![:space:]]}"}"
-  if ! command -v python3 >/dev/null 2>&1; then
+  PYTHON_BIN=""
+  if [ -x "$PWD/.venv/bin/python" ]; then
+    PYTHON_BIN="$PWD/.venv/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+  else
     echo "python3 is required to validate OAUTH_STORAGE_ENCRYPTION_KEY." >&2
     exit 1
   fi
-  if ! FERNET_KEY="$OAUTH_STORAGE_ENCRYPTION_KEY" python3 -c '
+  if ! FERNET_KEY="$OAUTH_STORAGE_ENCRYPTION_KEY" "$PYTHON_BIN" -c '
 import base64, os, sys
 key = os.environ.get("FERNET_KEY", "")
 try:
-    raw = base64.urlsafe_b64decode(key.encode("ascii"))
+    raw = key.encode("ascii")
+except UnicodeEncodeError:
+    sys.exit(1)
+try:
+    from cryptography.fernet import Fernet
+except ImportError:
+    Fernet = None
+if Fernet is not None:
+    try:
+        Fernet(raw)
+    except (ValueError, TypeError):
+        sys.exit(1)
+    sys.exit(0)
+# Match cryptography Fernet when it is not installed: url-safe alphabet,
+# ASCII whitespace ignored, and exactly 32 bytes after decode.
+compact = bytes(c for c in raw if c not in b" \t\n\r\v\f")
+alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_="
+if not compact or any(c not in alphabet for c in compact):
+    sys.exit(1)
+pad = b"=" * ((4 - (len(compact) % 4)) % 4)
+try:
+    decoded = base64.urlsafe_b64decode(compact + pad)
 except Exception:
     sys.exit(1)
-sys.exit(0 if len(raw) == 32 else 1)
+sys.exit(0 if len(decoded) == 32 else 1)
 '; then
     echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ENCRYPTION_KEY is not a valid Fernet key." >&2
     exit 1

@@ -64,7 +64,7 @@ if os.environ.get("AUTH_CLIENT_ID"):
         )
     _auth = RefreshSerializedAzureProvider(
         client_id=os.environ["AUTH_CLIENT_ID"],
-        client_secret=os.environ.get("AUTH_CLIENT_SECRET"),
+        client_secret=(os.environ.get("AUTH_CLIENT_SECRET") or "").strip(),
         tenant_id=os.environ["AUTH_TENANT_ID"],
         required_scopes=["read"],
         base_url=os.environ["PUBLIC_BASE_URL"],

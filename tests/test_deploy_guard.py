@@ -3,12 +3,15 @@
 The az stub records every call and succeeds, so a full rerun can be asserted.
 Secrets are redacted from the log.
 """
+import base64
 import hashlib
 import os
 import stat
 import subprocess
 import tempfile
 import unittest
+
+from friend_mcp.oauth_storage import OAuthClientStorage
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECRET = "fake-client-secret-value-0123"
@@ -431,6 +434,42 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
         self.assertNotIn("Traceback", r.stdout)
 
+    def runtime_accepts_fernet_key(self, key):
+        try:
+            OAuthClientStorage.validate_fernet_key(key.strip(), "OAUTH_STORAGE_ENCRYPTION_KEY")
+        except SystemExit:
+            return False
+        return True
+
+    def test_deploy_and_runtime_agree_on_fernet_keys(self):
+        padded = FERNET
+        cases = {
+            "standard base64 slash": "Co8DrF7xAEb4kg3yNwCnpsQw3/gOCV6I8Erv1peiOAk=",
+            "standard base64 plus": "kMriNQS+CYyhdUaGviJ1dG4gPXFdUbbk59eSPhCL2ZI=",
+            "unpadded urlsafe": padded.rstrip("="),
+            "padded urlsafe": padded,
+            "wrong length": base64.urlsafe_b64encode(b"short-key").decode("ascii"),
+            "whitespace": "  " + padded + "  ",
+        }
+        for label, key in cases.items():
+            runtime_ok = self.runtime_accepts_fernet_key(key)
+            r, calls = self.run_deploy({**AUTH_STORAGE, "OAUTH_STORAGE_ENCRYPTION_KEY": key})
+            deploy_ok = r.returncode == 0
+            self.assertEqual(deploy_ok, runtime_ok, label + ": " + r.stderr)
+            if not deploy_ok:
+                self.assertEqual(calls, [], label)
+                self.assertIn("not a valid Fernet key", r.stderr)
+            self.assertNotIn(key.strip(), r.stdout + r.stderr)
+
+    def test_client_secret_whitespace_is_stripped_before_fingerprint(self):
+        r, calls = self.run_deploy(
+            {**AUTH_STORAGE, "AUTH_CLIENT_SECRET": "  " + SECRET + "  "}
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        secret = next(c for c in calls if c.startswith("containerapp secret set"))
+        self.assertIn(AUTH_SECRET + "=<redacted>", secret)
+        self.assertNotIn(fingerprint("  " + SECRET + "  "), secret)
+
     def test_invalid_fernet_key_stops_before_az(self):
         r, calls = self.run_deploy(
             {**AUTH_STORAGE, "OAUTH_STORAGE_ENCRYPTION_KEY": "not-a-fernet-key"}
@@ -441,15 +480,21 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotIn("not-a-fernet-key", r.stdout + r.stderr)
 
     def test_missing_python3_is_reported_separately(self):
-        with tempfile.TemporaryDirectory() as d:
-            os.symlink("/bin/bash", os.path.join(d, "bash"))
-            os.symlink("/bin/date", os.path.join(d, "date"))
-            az = os.path.join(d, "az")
-            with open(az, "w") as f:
-                f.write("#!/bin/bash\n")
-                f.write('echo "$*" >> "$AZ_LOG"\n')
-            os.chmod(az, os.stat(az).st_mode | stat.S_IEXEC)
-            r, calls = self.run_deploy({**AUTH_STORAGE, "PATH": d})
+        venv = os.path.join(REPO, ".venv")
+        hidden = venv + ".hidden-python-test"
+        os.rename(venv, hidden)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                os.symlink("/bin/bash", os.path.join(d, "bash"))
+                os.symlink("/bin/date", os.path.join(d, "date"))
+                az = os.path.join(d, "az")
+                with open(az, "w") as f:
+                    f.write("#!/bin/bash\n")
+                    f.write('echo "$*" >> "$AZ_LOG"\n')
+                os.chmod(az, os.stat(az).st_mode | stat.S_IEXEC)
+                r, calls = self.run_deploy({**AUTH_STORAGE, "PATH": d})
+        finally:
+            os.rename(hidden, venv)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("python3 is required", r.stderr)

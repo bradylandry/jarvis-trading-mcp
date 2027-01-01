@@ -54,6 +54,36 @@ class StartupAuthTests(unittest.TestCase):
     def test_missing_secret_refuses_with_clear_message(self):
         self.assertRefused(start(SIGNIN))
 
+    def test_client_secret_whitespace_is_stripped(self):
+        code = (
+            "import friend_mcp.server as s\n"
+            "def _run(**k):\n"
+            "    secret = s._auth._upstream_client_secret.get_secret_value()\n"
+            "    print('STRIPPED' if secret == " + repr(SECRET) + " else 'RAW')\n"
+            "s.mcp.run = _run\n"
+            "s.main()\n"
+        )
+        env_secret = "  " + SECRET + "  "
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("AUTH_", "JARVIS_", "KEY_VAULT", "ALLOW_", "OAUTH_", "CONTAINER_APP"))}
+        env.update(
+            PYTHONPATH=REPO,
+            JARVIS_TRADING_TOKEN="fake",
+            JARVIS_TRADING_API="http://127.0.0.1:9",
+            HTTPS_PROXY="http://127.0.0.1:9",
+            HTTP_PROXY="http://127.0.0.1:9",
+            FASTMCP_HOME=os.path.join(REPO, ".test-fastmcp-home"),
+            HOST="0.0.0.0",
+            **SIGNIN,
+            AUTH_CLIENT_SECRET=env_secret,
+        )
+        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("STRIPPED", out)
+        self.assertNotIn(SECRET, out)
+        self.assertNotIn(env_secret, out)
+
     def test_real_secret_starts_and_is_not_printed(self):
         r = start({**SIGNIN, "AUTH_CLIENT_SECRET": SECRET})
         out = r.stdout + r.stderr
