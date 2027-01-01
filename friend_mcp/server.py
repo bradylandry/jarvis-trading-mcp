@@ -57,14 +57,15 @@ _auth = None
 if os.environ.get("AUTH_CLIENT_ID"):
     # Fail CLOSED on half-set sign-in. With an empty secret, FastMCP derives its JWT signing key
     # and storage key from the empty string, a public value, and still starts.
-    if not (os.environ.get("AUTH_CLIENT_SECRET") or "").strip():
+    client_secret = OAuthClientStorage.strip_ascii(os.environ.get("AUTH_CLIENT_SECRET") or "")
+    if not client_secret:
         raise SystemExit(
             "refusing to start: AUTH_CLIENT_ID is set but AUTH_CLIENT_SECRET is empty; "
             "set the client secret or unset AUTH_CLIENT_ID"
         )
     _auth = RefreshSerializedAzureProvider(
         client_id=os.environ["AUTH_CLIENT_ID"],
-        client_secret=(os.environ.get("AUTH_CLIENT_SECRET") or "").strip(),
+        client_secret=client_secret,
         tenant_id=os.environ["AUTH_TENANT_ID"],
         required_scopes=["read"],
         base_url=os.environ["PUBLIC_BASE_URL"],

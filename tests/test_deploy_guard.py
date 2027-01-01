@@ -74,6 +74,14 @@ if "--secrets" in args:
 
 with open(log, "a") as f:
     f.write(" ".join(redacted) + "\n")
+if "--secrets" in args and os.environ.get("AZ_SECRET_LOG"):
+    idx = args.index("--secrets")
+    with open(os.environ["AZ_SECRET_LOG"], "a") as f:
+        for arg in args[idx + 1 :]:
+            if arg.startswith("-"):
+                break
+            if "=" in arg:
+                f.write(arg + "\n")
 
 joined = " ".join(args)
 if args[:2] == ["containerapp", "show"] and "--query" not in args:
@@ -170,6 +178,8 @@ class DeployGuardTests(unittest.TestCase):
             }
             env["PATH"] = d + os.pathsep + env.get("PATH", "")
             env["AZ_LOG"] = log
+            secret_log = os.path.join(d, "az-secrets.log")
+            env["AZ_SECRET_LOG"] = secret_log
             if app_exists:
                 env["AZ_APP_EXISTS"] = "1"
             env.setdefault("IMAGE_TAG", "testdeploytag")
@@ -188,6 +198,13 @@ class DeployGuardTests(unittest.TestCase):
             if os.path.exists(log):
                 with open(log) as f:
                     calls = [line.rstrip("\n") for line in f if line.strip()]
+            self.secret_values = {}
+            if os.path.exists(secret_log):
+                with open(secret_log) as f:
+                    for line in f:
+                        name, _, value = line.rstrip("\n").partition("=")
+                        if name:
+                            self.secret_values[name] = value
         return r, calls
 
     def test_client_id_without_secret_stops_before_az(self):
@@ -460,6 +477,7 @@ class DeployGuardTests(unittest.TestCase):
             "non-canonical last character": body[:-1] + bad_last + "=",
             "interior whitespace": padded[:10] + " " + padded[10:],
             "non-ascii letter": padded[:5] + "é" + padded[6:],
+            "nbsp padded": "\u00a0" + padded + "\u00a0",
             "generated padded": generated,
             "generated unpadded": generated.rstrip("="),
         }
@@ -472,6 +490,63 @@ class DeployGuardTests(unittest.TestCase):
                 self.assertEqual(calls, [], label)
                 self.assertIn("not a valid Fernet key", r.stderr)
             self.assertNotIn(key.strip(), r.stdout + r.stderr)
+
+    def test_nbsp_padded_client_secret_is_kept_on_both_sides(self):
+        nbsp_secret = "\u00a0" + SECRET + "\u00a0"
+        r, calls = self.run_deploy({**AUTH_STORAGE, "AUTH_CLIENT_SECRET": nbsp_secret})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        secret = next(c for c in calls if c.startswith("containerapp secret set"))
+        self.assertIn("auth-" + fingerprint(nbsp_secret) + "=<redacted>", secret)
+        self.assertNotIn(AUTH_SECRET + "=", secret)
+        self.assertEqual(
+            OAuthClientStorage.strip_ascii(nbsp_secret),
+            nbsp_secret,
+        )
+        self.assertNotIn(SECRET, r.stdout + r.stderr)
+
+    def test_unpadded_and_padded_fernet_keys_share_one_secret(self):
+        unpadded = FERNET.rstrip("=")
+        r, calls = self.run_deploy(
+            {**AUTH_STORAGE, "OAUTH_STORAGE_ENCRYPTION_KEY": unpadded}
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        secret = next(c for c in calls if c.startswith("containerapp secret set"))
+        self.assertIn(KEY_SECRET + "=<redacted>", secret)
+        self.assertEqual(self.secret_values.get(KEY_SECRET), FERNET)
+        self.assertNotIn(FERNET, r.stdout + r.stderr)
+        self.assertNotIn(unpadded, r.stdout + r.stderr)
+
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET,
+                "AZ_EXISTING_SECRETS": KEY_SECRET + " " + AUTH_SECRET,
+                **self.live_env(KEY_SECRET),
+            },
+            app_exists=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
+        self.assertNotIn("ROTATE_OAUTH_KEY", r.stderr)
+
+        r, calls = self.run_deploy(
+            {**AUTH_STORAGE, "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET}
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.secret_values.get(KEY_SECRET), FERNET)
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                "OAUTH_STORAGE_ENCRYPTION_KEY": unpadded,
+                "AZ_EXISTING_SECRETS": KEY_SECRET + " " + AUTH_SECRET,
+                **self.live_env(KEY_SECRET),
+            },
+            app_exists=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
+        self.assertNotIn(FERNET, r.stdout + r.stderr)
+        self.assertNotIn(unpadded, r.stdout + r.stderr)
 
     def test_client_secret_whitespace_is_stripped_before_fingerprint(self):
         r, calls = self.run_deploy(

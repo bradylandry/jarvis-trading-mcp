@@ -376,11 +376,18 @@ class OAuthClientStorage:
     REQUIRE_ENV = "OAUTH_REQUIRE_DURABLE_STORAGE"
     CONTAINER_APP_ENV = "CONTAINER_APP_NAME"
     DEFAULT_CONTAINER = "oauth-state"
+    # Same ASCII set deploy.sh strips under LC_ALL=C. Not Python's Unicode strip().
+    ASCII_WHITESPACE = " \t\n\r\v\f"
+
+    @staticmethod
+    def strip_ascii(value: str) -> str:
+        """Strip the shared ASCII whitespace set from both ends."""
+        return value.strip(OAuthClientStorage.ASCII_WHITESPACE)
 
     @staticmethod
     def env_value(name: str) -> str:
-        """Return a stripped env var, treating missing and whitespace as empty."""
-        return (os.environ.get(name) or "").strip()
+        """Return an ASCII-stripped env var, treating missing and whitespace as empty."""
+        return OAuthClientStorage.strip_ascii(os.environ.get(name) or "")
 
     @staticmethod
     def parse_bool_flag(name: str) -> bool:
@@ -454,7 +461,7 @@ class OAuthClientStorage:
     @staticmethod
     def validate_fernet_key(encryption_key: str, env_name: str) -> None:
         """Refuse a key that is not a canonical Fernet key. Does not include the key in the error."""
-        key = encryption_key.strip()
+        key = OAuthClientStorage.strip_ascii(encryption_key)
         if OAuthClientStorage.FERNET_KEY_RE.fullmatch(key) is None:
             raise SystemExit(f"refusing to start: {env_name} is not a valid Fernet key")
         try:

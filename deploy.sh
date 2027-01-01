@@ -57,27 +57,35 @@ REVISION_SUFFIX="r${TAG}-$(date +%s)"
 
 # Fail CLOSED on half-set sign-in, before touching Azure. With an empty client secret the server's
 # OAuth signing key would be derived from an empty string.
+# Strip only the ASCII whitespace Python uses: space, tab, LF, CR, VT, FF.
+# LC_ALL=C keeps this independent of the caller's locale.
+ascii_strip() {
+  local LC_ALL=C
+  local value="$1"
+  value="${value#"${value%%[!$' \t\n\r\v\f']*}"}"
+  value="${value%"${value##*[!$' \t\n\r\v\f']}"}"
+  printf '%s' "$value"
+}
+
 if [ -n "$AUTH_CLIENT_ID" ]; then
-  if [ -z "${AUTH_CLIENT_SECRET//[[:space:]]/}" ]; then
+  AUTH_CLIENT_SECRET="$(ascii_strip "$AUTH_CLIENT_SECRET")"
+  if [ -z "$AUTH_CLIENT_SECRET" ]; then
     echo "AUTH_CLIENT_ID is set but AUTH_CLIENT_SECRET is empty; set both (or neither for the first deploy)." >&2
     exit 1
   fi
-  AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET#"${AUTH_CLIENT_SECRET%%[![:space:]]*}"}"
-  AUTH_CLIENT_SECRET="${AUTH_CLIENT_SECRET%"${AUTH_CLIENT_SECRET##*[![:space:]]}"}"
-  if [ -z "${AUTH_TENANT_ID//[[:space:]]/}" ]; then
+  if [ -z "$(ascii_strip "$AUTH_TENANT_ID")" ]; then
     echo "AUTH_CLIENT_ID is set but AUTH_TENANT_ID is empty; set it to the landrycmd tenant id." >&2
     exit 1
   fi
-  if [ -z "${OAUTH_STORAGE_ACCOUNT//[[:space:]]/}" ]; then
+  if [ -z "$(ascii_strip "$OAUTH_STORAGE_ACCOUNT")" ]; then
     echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ACCOUNT is empty; durable Blob storage is required." >&2
     exit 1
   fi
-  if [ -z "${OAUTH_STORAGE_ENCRYPTION_KEY//[[:space:]]/}" ]; then
+  OAUTH_STORAGE_ENCRYPTION_KEY="$(ascii_strip "$OAUTH_STORAGE_ENCRYPTION_KEY")"
+  if [ -z "$OAUTH_STORAGE_ENCRYPTION_KEY" ]; then
     echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ENCRYPTION_KEY is empty; set the Fernet key." >&2
     exit 1
   fi
-  OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY#"${OAUTH_STORAGE_ENCRYPTION_KEY%%[![:space:]]*}"}"
-  OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY%"${OAUTH_STORAGE_ENCRYPTION_KEY##*[![:space:]]}"}"
   # Same rule as friend_mcp.oauth_storage.validate_fernet_key. Independent of
   # the cryptography version on the deploy machine. LC_ALL=C keeps [A-Za-z]
   # from matching accented letters in a UTF-8 locale.
@@ -88,6 +96,10 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   ); then
     echo "AUTH_CLIENT_ID is set but OAUTH_STORAGE_ENCRYPTION_KEY is not a valid Fernet key." >&2
     exit 1
+  fi
+  # Fingerprint and store the padded form so the unpadded key is the same secret.
+  if [ "${#OAUTH_STORAGE_ENCRYPTION_KEY}" -eq 43 ]; then
+    OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY}="
   fi
   if ! command -v python3 >/dev/null 2>&1; then
     echo "python3 is required to read revision JSON" >&2
