@@ -209,7 +209,7 @@ az containerapp logs show -n jarvis-trading-mcp -g rg-jarvis-mcp \
    different key secret. The script removes the previous env var and leaves
    old fingerprint secrets in place. After no revision, active or inactive,
    references an old secret, remove it with
-   `scripts/cleanup-oauth-key-secret.sh oauth-enc-key-<old fingerprint>`.
+   `scripts/cleanup-oauth-key-secret.sh oauth-<old fingerprint>`.
 
 Removing `_PREVIOUS` before that restart and re-encrypt pass finishes makes
 unread registrations and idle tokens undecryptable. Those clients must sign
@@ -263,9 +263,9 @@ az containerapp revision deactivate -n jarvis-trading-mcp -g rg-jarvis-mcp \
   --revision "<failed-rotation-revision>"
 ```
 
-If that revision already rewrote blobs or the canary under key B, do not
-roll back to key A yet. Deploy B with `ROTATE_OAUTH_KEY=1` until B is
-serving, then roll back. A rollback while A is still serving sets
+Always roll B forward with `ROTATE_OAUTH_KEY=1` until B is serving, then
+roll back. If the image was the failure, set `IMAGE_TAG` to a known-good
+tag for that roll-forward. A rollback while A is still serving sets
 `_PREVIOUS` from A's key, so the rollback revision cannot read blobs that
 B already wrote under key B.
 

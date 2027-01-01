@@ -426,6 +426,7 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(any(c.startswith("containerapp secret set") for c in calls))
         self.assertIn("could not read revision", r.stderr)
+        self.assertIn("az containerapp revision show", r.stderr)
         self.assertNotIn("revision show failed", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertNotIn("Traceback", r.stdout)
@@ -438,6 +439,16 @@ class DeployGuardTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("not a valid Fernet key", r.stderr)
         self.assertNotIn("not-a-fernet-key", r.stdout + r.stderr)
+
+    def test_missing_python3_is_reported_separately(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.symlink("/bin/bash", os.path.join(d, "bash"))
+            os.symlink("/bin/date", os.path.join(d, "date"))
+            r, calls = self.run_deploy({**AUTH_STORAGE, "PATH": d})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("python3 is required", r.stderr)
+        self.assertNotIn("not a valid Fernet key", r.stderr)
 
     def test_failed_rotation_revision_is_named_in_the_refusal(self):
         r, calls = self.run_deploy(
@@ -482,6 +493,21 @@ class DeployGuardTests(unittest.TestCase):
             update,
         )
 
+    def test_rerun_rotation_without_live_previous_does_not_reset_to_current(self):
+        r, calls = self.run_deploy(
+            {
+                **AUTH_STORAGE,
+                "OAUTH_STORAGE_ENCRYPTION_KEY": FERNET_NEW,
+                "ROTATE_OAUTH_KEY": "1",
+                **self.live_env(KEY_SECRET_NEW),
+            },
+            app_exists=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        update = next(c for c in calls if c.startswith("containerapp update"))
+        self.assertNotIn("OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS=secretref:", update)
+        self.assertIn("--remove-env-vars OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS", update)
+
     def test_canary_recovery_docs_use_rotate_flow(self):
         docs = os.path.join(REPO, "docs/oauth-durable-storage.md")
         with open(docs) as f:
@@ -502,14 +528,18 @@ class DeployGuardTests(unittest.TestCase):
         self.assertIn("manual or legacy", recovery)
         failed = text.split("**Failed rotation revision.**", 1)[1].split("**Rollback", 1)[0]
         self.assertIn("deactivate", failed)
-        self.assertIn("until B is", failed)
-        self.assertIn("serving, then roll back", failed)
+        self.assertIn("Always roll B forward", failed)
+        self.assertIn("until B is serving", failed)
+        self.assertNotIn("already rewrote", failed)
         rollback = text.split("**Rollback after rotation.**", 1)[1].split("## Local development", 1)[0]
         self.assertIn("ROTATE_OAUTH_KEY=1", rollback)
         self.assertIn("IMAGE_TAG", rollback)
         self.assertIn("revision deactivate", rollback)
         self.assertIn("cannot restart", text)
         self.assertIn("20 characters", text)
+        self.assertNotIn("oauth-enc-key", text)
+        self.assertIn("oauth-<old fingerprint>", text)
+        self.assertIn("known-good", failed)
         self.assertIn("ROTATE_OAUTH_KEY=1", text.split("## Runtime behaviour", 1)[0])
 
     def test_changed_client_secret_gets_a_new_name(self):
@@ -606,6 +636,7 @@ class DeployGuardTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(any(c.startswith("containerapp secret remove") for c in calls))
         self.assertIn("could not read revision", r.stderr)
+        self.assertIn("az containerapp revision show", r.stderr)
         self.assertNotIn("revision show failed", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertNotIn("Traceback", r.stdout)

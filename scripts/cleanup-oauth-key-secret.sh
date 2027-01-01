@@ -26,7 +26,7 @@ REVISIONS="$(az containerapp revision list -n "$APP" -g "$RG" --all \
 while IFS= read -r rev; do
   [ -z "$rev" ] && continue
   if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json 2>/dev/null)"; then
-    echo "refusing to remove $SECRET_NAME: could not read revision $rev." >&2
+    echo "refusing to remove $SECRET_NAME: could not read revision $rev. Rerun: az containerapp revision show -n $APP -g $RG --revision $rev" >&2
     exit 1
   fi
   if ! REV_REFS="$(printf '%s' "$REV_JSON" | python3 -c '

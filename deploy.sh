@@ -76,6 +76,10 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   fi
   OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY#"${OAUTH_STORAGE_ENCRYPTION_KEY%%[![:space:]]*}"}"
   OAUTH_STORAGE_ENCRYPTION_KEY="${OAUTH_STORAGE_ENCRYPTION_KEY%"${OAUTH_STORAGE_ENCRYPTION_KEY##*[![:space:]]}"}"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required to validate OAUTH_STORAGE_ENCRYPTION_KEY." >&2
+    exit 1
+  fi
   if ! FERNET_KEY="$OAUTH_STORAGE_ENCRYPTION_KEY" python3 -c '
 import base64, os, sys
 key = os.environ.get("FERNET_KEY", "")
@@ -166,7 +170,7 @@ if [ -n "$AUTH_CLIENT_ID" ]; then
   while IFS= read -r rev; do
     [ -z "$rev" ] && continue
     if ! REV_JSON="$(az containerapp revision show -n "$APP" -g "$RG" --revision "$rev" -o json 2>/dev/null)"; then
-      echo "refusing to deploy: could not read revision $rev." >&2
+      echo "refusing to deploy: could not read revision $rev. Rerun: az containerapp revision show -n $APP -g $RG --revision $rev" >&2
       exit 1
     fi
     if ! REV_REFS="$(printf '%s' "$REV_JSON" | python3 -c '
