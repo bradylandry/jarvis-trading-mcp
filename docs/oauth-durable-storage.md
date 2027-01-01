@@ -89,8 +89,12 @@ old key secrets. Do not pass `OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS` to
 `deploy.sh`.
 
 Each deploy names the Fernet key secret
-`oauth-<first 12 hex of sha256(key)>` and the client secret
-`auth-<first 12 hex of sha256(secret)>`. If that name already exists,
+`oauth-<first 12 hex of sha256(stripped padded key)>`. The key is
+stripped of ASCII whitespace, and an unpadded 43-character key has `=`
+appended before hashing, so the padded and unpadded forms share one name.
+The client secret is named
+`auth-<first 12 hex of sha256(stripped secret)>`, after the same ASCII
+whitespace strip. If that name already exists,
 `deploy.sh` reuses it and does not overwrite it. A changed client secret
 gets a new name. The new revision points at those fingerprint names.
 

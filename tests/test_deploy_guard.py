@@ -491,6 +491,38 @@ class DeployGuardTests(unittest.TestCase):
                 self.assertIn("not a valid Fernet key", r.stderr)
             self.assertNotIn(key.strip(), r.stdout + r.stderr)
 
+    def bash_ascii_strip(self, value):
+        with open(os.path.join(REPO, "deploy.sh")) as f:
+            text = f.read()
+        start = text.index("ascii_strip() {")
+        end = text.index("\n}\n", start) + 3
+        script = text[start:end] + '\nascii_strip "$VALUE"\n'
+        r = subprocess.run(
+            ["bash", "-c", script],
+            env={**os.environ, "VALUE": value},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_bash_and_python_ascii_strip_agree(self):
+        cases = {
+            "space": "  secret-value  ",
+            "tab": "\tsecret-value\t",
+            "lf": "\nsecret-value\n",
+            "cr": "\rsecret-value\r",
+            "vt": "\vsecret-value\v",
+            "ff": "\fsecret-value\f",
+            "nbsp": "\u00a0secret-value\u00a0",
+        }
+        for label, value in cases.items():
+            bash_out = self.bash_ascii_strip(value)
+            python_out = OAuthClientStorage.strip_ascii(value)
+            self.assertEqual(bash_out, python_out, label)
+        self.assertEqual(self.bash_ascii_strip(cases["nbsp"]), cases["nbsp"])
+
     def test_nbsp_padded_client_secret_is_kept_on_both_sides(self):
         nbsp_secret = "\u00a0" + SECRET + "\u00a0"
         r, calls = self.run_deploy({**AUTH_STORAGE, "AUTH_CLIENT_SECRET": nbsp_secret})
