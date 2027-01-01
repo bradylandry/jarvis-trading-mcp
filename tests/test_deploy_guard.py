@@ -444,6 +444,11 @@ class DeployGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.symlink("/bin/bash", os.path.join(d, "bash"))
             os.symlink("/bin/date", os.path.join(d, "date"))
+            az = os.path.join(d, "az")
+            with open(az, "w") as f:
+                f.write("#!/bin/bash\n")
+                f.write('echo "$*" >> "$AZ_LOG"\n')
+            os.chmod(az, os.stat(az).st_mode | stat.S_IEXEC)
             r, calls = self.run_deploy({**AUTH_STORAGE, "PATH": d})
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
@@ -528,8 +533,10 @@ class DeployGuardTests(unittest.TestCase):
         self.assertIn("manual or legacy", recovery)
         failed = text.split("**Failed rotation revision.**", 1)[1].split("**Rollback", 1)[0]
         self.assertIn("deactivate", failed)
-        self.assertIn("Always roll B forward", failed)
-        self.assertIn("until B is serving", failed)
+        self.assertIn(
+            "Before any rollback, roll B forward with ROTATE_OAUTH_KEY=1 until B is serving.",
+            failed,
+        )
         self.assertNotIn("already rewrote", failed)
         rollback = text.split("**Rollback after rotation.**", 1)[1].split("## Local development", 1)[0]
         self.assertIn("ROTATE_OAUTH_KEY=1", rollback)

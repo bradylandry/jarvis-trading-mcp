@@ -263,8 +263,8 @@ az containerapp revision deactivate -n jarvis-trading-mcp -g rg-jarvis-mcp \
   --revision "<failed-rotation-revision>"
 ```
 
-Always roll B forward with `ROTATE_OAUTH_KEY=1` until B is serving, then
-roll back. If the image was the failure, set `IMAGE_TAG` to a known-good
+Before any rollback, roll B forward with ROTATE_OAUTH_KEY=1 until B is serving.
+If the image was the failure, set `IMAGE_TAG` to a known-good
 tag for that roll-forward. A rollback while A is still serving sets
 `_PREVIOUS` from A's key, so the rollback revision cannot read blobs that
 B already wrote under key B.
