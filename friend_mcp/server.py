@@ -18,6 +18,11 @@ All tools are read-only research: none place orders, move funds, or write anythi
 Env vars:
   # user auth (deployed only; landrycmd tenant)
   AUTH_CLIENT_ID, AUTH_CLIENT_SECRET, AUTH_TENANT_ID, PUBLIC_BASE_URL
+  # durable OAuth state (deployed). AUTH_CLIENT_SECRET still signs FastMCP JWTs and must stay unchanged.
+  OAUTH_STORAGE_ACCOUNT, OAUTH_STORAGE_CONTAINER, OAUTH_STORAGE_ENCRYPTION_KEY
+  OAUTH_STORAGE_ENCRYPTION_KEY_PREVIOUS  -> optional previous Fernet key during rotation
+  OAUTH_REQUIRE_DURABLE_STORAGE          -> refuse to start without durable Blob storage
+  CONTAINER_APP_NAME                     -> set by Azure; also requires durable storage
   # backend token (one source required):
   JARVIS_TRADING_TOKEN                        -> local dev (from Keychain via run-local.sh)
   KEY_VAULT_URL + JARVIS_TOKEN_SECRET_NAME    -> Azure (pull via Managed Identity)
@@ -39,7 +44,8 @@ from urllib.parse import urljoin
 
 import httpx
 from fastmcp import FastMCP
-from fastmcp.server.auth.providers.azure import AzureProvider
+
+from friend_mcp.oauth_storage import OAuthClientStorage, RefreshSerializedAzureProvider
 
 API_BASE = os.environ.get("JARVIS_TRADING_API", "https://trading.landrycmd.com").rstrip("/")
 TIMEOUT_S = 90
@@ -51,17 +57,25 @@ _auth = None
 if os.environ.get("AUTH_CLIENT_ID"):
     # Fail CLOSED on half-set sign-in. With an empty secret, FastMCP derives its JWT signing key
     # and storage key from the empty string, a public value, and still starts.
-    if not (os.environ.get("AUTH_CLIENT_SECRET") or "").strip():
+    client_secret = OAuthClientStorage.strip_ascii(os.environ.get("AUTH_CLIENT_SECRET") or "")
+    if not client_secret:
         raise SystemExit(
             "refusing to start: AUTH_CLIENT_ID is set but AUTH_CLIENT_SECRET is empty; "
             "set the client secret or unset AUTH_CLIENT_ID"
         )
-    _auth = AzureProvider(
+    _auth = RefreshSerializedAzureProvider(
         client_id=os.environ["AUTH_CLIENT_ID"],
-        client_secret=os.environ.get("AUTH_CLIENT_SECRET"),
+        client_secret=client_secret,
         tenant_id=os.environ["AUTH_TENANT_ID"],
         required_scopes=["read"],
         base_url=os.environ["PUBLIC_BASE_URL"],
+        client_storage=OAuthClientStorage.build(
+            probe=OAuthClientStorage.require_durable()
+        ),
+    )
+elif OAuthClientStorage.require_durable() or OAuthClientStorage.any_storage_env_set():
+    raise SystemExit(
+        "refusing to start: durable OAuth storage is configured but AUTH_CLIENT_ID is empty"
     )
 
 mcp = FastMCP(

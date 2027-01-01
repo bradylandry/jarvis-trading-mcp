@@ -84,8 +84,9 @@ def install(world, env=None):
 
     httpx.get = fake_get
 
-    for k in ("JARVIS_TRADING_TOKEN", "AUTH_CLIENT_ID", "AUTH_CLIENT_SECRET"):
-        os.environ.pop(k, None)
+    for k in list(os.environ):
+        if k.startswith("OAUTH_") or k in ("JARVIS_TRADING_TOKEN", "AUTH_CLIENT_ID", "AUTH_CLIENT_SECRET"):
+            os.environ.pop(k, None)
     os.environ.update(
         KEY_VAULT_URL="https://fake-vault.invalid/",
         JARVIS_TOKEN_SECRET_NAME="fake-secret",
